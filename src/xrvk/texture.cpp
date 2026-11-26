@@ -165,6 +165,63 @@ namespace xrlib
 		return VK_SUCCESS;
 	}
 
+	VkResult CTextureManager::CreateVolumeTextureFromData( STexture &outTexture, VkFormat format, const void *data, uint32_t size )
+	{
+		const vkutils::SFormatBlock block = vkutils::GetFormatBlock( format );
+
+		if ( !data || !size || !block.bytes || block.width != 1 || block.height != 1 )
+			return VK_ERROR_INITIALIZATION_FAILED;
+
+		VkFormatProperties properties;
+		vkGetPhysicalDeviceFormatProperties( GetPhysicalDevice(), format, &properties );
+		const VkFormatFeatureFlags required = VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT | VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
+
+		if ( ( properties.optimalTilingFeatures & required ) != required )
+			return VK_ERROR_FORMAT_NOT_SUPPORTED;
+
+		outTexture.width = outTexture.height = size;
+		outTexture.format = format;
+
+		VkImageCreateInfo image { VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO };
+		image.imageType = VK_IMAGE_TYPE_3D;
+		image.format = format;
+		image.extent = { size, size, size };
+		image.mipLevels = 1;
+		image.arrayLayers = 1;
+		image.samples = VK_SAMPLE_COUNT_1_BIT;
+		image.tiling = VK_IMAGE_TILING_OPTIMAL;
+		image.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+		VK_CHECK_RETURN( vkCreateImage( GetDevice(), &image, nullptr, &outTexture.image ) );
+
+		VkMemoryRequirements requirements;
+		vkGetImageMemoryRequirements( GetDevice(), outTexture.image, &requirements );
+
+		VkMemoryAllocateInfo allocation { VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO };
+		allocation.allocationSize = requirements.size;
+		allocation.memoryTypeIndex = vkutils::FindMemoryType( GetPhysicalDevice(), requirements.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT );
+		VK_CHECK_RETURN( vkAllocateMemory( GetDevice(), &allocation, nullptr, &outTexture.memory ) );
+		VK_CHECK_RETURN( vkBindImageMemory( GetDevice(), outTexture.image, outTexture.memory, 0 ) );
+
+		const vkutils::SImageMip mip { 0, static_cast< VkDeviceSize >( size ) * size * size * block.bytes };
+		vkutils::SImageUpload upload { outTexture.image, { static_cast< const uint8_t * >( data ), static_cast< size_t >( mip.size ) }, size, size, format, { &mip, 1 } };
+		upload.depth = size;
+		VK_CHECK_RETURN( vkutils::UploadTextureDataToImages( GetDevice(), GetPhysicalDevice(), m_pool, GetGraphicsQueue(), { &upload, 1 } ) );
+
+		VkImageViewCreateInfo view { VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO };
+		view.image = outTexture.image;
+		view.viewType = VK_IMAGE_VIEW_TYPE_3D;
+		view.format = format;
+		view.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
+		VK_CHECK_RETURN( vkCreateImageView( GetDevice(), &view, nullptr, &outTexture.view ) );
+
+		// Clamp the sampler at the edges (the default repeats)
+		STextureSamplerConfig config;
+		config.addressModeU = config.addressModeV = config.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+		config.anisotropyEnable = false;
+		config.maxLod = 0;
+		return CreateSampler( outTexture.sampler, GetDevice(), config );
+	}
+
 	VkResult CTextureManager::CreateSampler(VkSampler &outSampler, VkDevice device, const STextureSamplerConfig &config ) 
 	{ 
 		VkSamplerCreateInfo samplerInfo {};
@@ -197,6 +254,16 @@ namespace xrlib
 
 	void CTextureManager::DestroyTexture( STexture &texture )
 	{
+		if ( texture.shared )
+		{
+			texture.image = VK_NULL_HANDLE;
+			texture.memory = VK_NULL_HANDLE;
+			texture.view = VK_NULL_HANDLE;
+			texture.srgbView = VK_NULL_HANDLE;
+			texture.sampler = VK_NULL_HANDLE;
+			return;
+		}
+
 		if ( texture.srgbView != VK_NULL_HANDLE )
 			vkDestroyImageView( GetDevice(), texture.srgbView, nullptr );
 		if ( texture.view != VK_NULL_HANDLE )

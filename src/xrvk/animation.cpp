@@ -73,7 +73,10 @@ namespace xrlib
 			}
 
 			m_vecNodes.push_back( std::move( data ) );
+			m_vecNodeNames.emplace_back( node.name );
 		}
+
+		m_vecNodeOffsets.assign( m_vecNodes.size(), XrVector3f {} );
 
 		for ( size_t i = 0; i < m_vecNodes.size(); ++i )
 			if ( m_vecParents[ i ] == SIZE_MAX )
@@ -225,21 +228,23 @@ namespace xrlib
 		Sample( 0 );
 	}
 
-	void CAnimation::SetClip( size_t unClipIndex )
+	void CAnimation::SetClip( size_t unClipIndex, bool bSampleStart )
 	{
 		if ( unClipIndex >= m_vecClips.size() )
 			throw std::out_of_range( "Animation clip wasn't found" );
 
 		m_unClipIndex = unClipIndex;
-		Sample( 0 );
+
+		if ( bSampleStart )
+			Sample( 0 );
 	}
 
-	void CAnimation::SetClip( std::string_view sName )
+	void CAnimation::SetClip( std::string_view sName, bool bSampleStart )
 	{
 		for ( size_t i = 0; i < m_vecClips.size(); ++i )
 			if ( m_vecClips[ i ].name == sName )
 			{
-				SetClip( i );
+				SetClip( i, bSampleStart );
 				return;
 			}
 
@@ -257,12 +262,27 @@ namespace xrlib
 		return static_cast< double >( clip.end ) - clip.start;
 	}
 
-	void CAnimation::Sample( double seconds, bool bLoop )
+	size_t CAnimation::FindNode( std::string_view sName ) const
+	{
+		for ( size_t i = 0; i < m_vecNodeNames.size(); ++i )
+			if ( m_vecNodeNames[ i ] == sName )
+				return i;
+
+		return SIZE_MAX;
+	}
+
+	void CAnimation::SetNodeOffset( size_t unNodeIndex, const XrVector3f &offset )
+	{
+		if ( unNodeIndex < m_vecNodeOffsets.size() )
+			m_vecNodeOffsets[ unNodeIndex ] = offset;
+	}
+
+	void CAnimation::Sample( double seconds, bool bLoop, bool bResetPose, float fWeight )
 	{
 		if ( !std::isfinite( seconds ) )
 			throw std::invalid_argument( "Animation time must be finite" );
 
-		for ( size_t i = 0; i < m_vecNodes.size(); ++i )
+		for ( size_t i = 0; i < m_vecNodes.size() && bResetPose; ++i )
 		{
 			const auto &node = m_vecNodes[ i ];
 			m_vecPose[ i ] = node.transform;
@@ -338,12 +358,14 @@ namespace xrlib
 					if ( dot( value, value ) <= 1e-20f )
 						throw std::runtime_error( "Animation produced a zero quaternion" );
 
-					trs.rotation = normalize( fquat( value[ 0 ], value[ 1 ], value[ 2 ], value[ 3 ] ) );
+					const auto rotation = normalize( fquat( value[ 0 ], value[ 1 ], value[ 2 ], value[ 3 ] ) );
+					trs.rotation = fWeight >= 1.f ? rotation : slerp( trs.rotation, rotation, fWeight );
 				}
 				else
 				{
 					auto &target = curve.path == fastgltf::AnimationPath::Translation ? trs.translation : trs.scale;
-					target = { value[ 0 ], value[ 1 ], value[ 2 ] };
+					const fvec3 sampled { value[ 0 ], value[ 1 ], value[ 2 ] };
+					target = fWeight >= 1.f ? sampled : fvec3( target + ( sampled - target ) * fWeight );
 				}
 			}
 		}
@@ -352,6 +374,12 @@ namespace xrlib
 		{
 			fastgltf::Node pose;
 			pose.transform = m_vecPose[ node ];
+			if ( auto *trs = std::get_if< fastgltf::TRS >( &pose.transform ) )
+			{
+				const auto &offset = m_vecNodeOffsets[ node ];
+				trs->translation += fvec3( offset.x, offset.y, offset.z );
+			}
+
 			const auto local = fastgltf::getTransformMatrix( pose );
 			const size_t parent = m_vecParents[ node ];
 			m_vecWorld[ node ] = parent == SIZE_MAX ? local : m_vecWorld[ parent ] * local;

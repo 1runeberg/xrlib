@@ -62,6 +62,8 @@ namespace vkutils
 	{
 		VkDeviceSize offset;
 		VkDeviceSize size;
+
+		bool operator==( const SImageMip & ) const = default;
 	};
 
 	/// <summary>Borrowed pixels and optional mip ranges for a newly created image</summary>
@@ -74,6 +76,7 @@ namespace vkutils
 		VkFormat format;
 		std::span< const SImageMip > mips {}; // Empty for a single-level image
 		uint32_t layers = 1;				  // Each mip contains tightly packed array layers
+		uint32_t depth = 1;					  // Slices of a 3D image, tightly packed in each mip
 	};
 
 
@@ -100,6 +103,9 @@ namespace vkutils
 		VkDeviceMemory m_memory = VK_NULL_HANDLE;
 		VkCommandBuffer m_commands = VK_NULL_HANDLE;
 		VkFence m_fence = VK_NULL_HANDLE;
+		VkResult Finish( VkResult result );
+
+		std::vector< VkImage > m_images;
 		bool m_prepared = false;
 		bool m_submitted = false;
 		VkResult m_result = VK_NOT_READY;

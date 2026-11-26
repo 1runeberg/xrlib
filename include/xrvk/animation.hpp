@@ -13,6 +13,7 @@
 #pragma once
 
 #include <fastgltf/types.hpp>
+#include <string>
 #include <string_view>
 #include <xrvk/mesh.hpp>
 
@@ -54,13 +55,30 @@ namespace xrlib
 
 		CAnimation( const fastgltf::Asset &asset, const std::vector< SMeshVertex > &vertices, const std::vector< SAnimationMesh > &meshes );
 
-		void SetClip( size_t unClipIndex );
-		void SetClip( std::string_view sName );
+		/// <summary>Selects a clip by index</summary>
+		/// <param name="bSampleStart">Sample the start of the clip immediately</param>
+		void SetClip( size_t unClipIndex, bool bSampleStart = true );
+
+		/// <summary>Selects a clip by name</summary>
+		/// <param name="bSampleStart">Sample the start of the clip immediately</param>
+		void SetClip( std::string_view sName, bool bSampleStart = true );
 		size_t GetClipCount() const { return m_vecClips.size(); }
 		std::string_view GetClipName( size_t unClipIndex ) const;
 		double GetDuration() const;
 
-		void Sample( double seconds, bool bLoop = true );
+		/// <summary>Samples the selected clip at the given time in seconds</summary>
+		/// <param name="bLoop">Loop playback when true, clamp to the clip when false</param>
+		/// <param name="bResetPose">Start from the rest pose when true, layer over the current pose when false</param>
+		/// <param name="fWeight">Blend weight for node transforms only (morph weights are sampled directly)</param>
+		void Sample( double seconds, bool bLoop = true, bool bResetPose = true, float fWeight = 1.f );
+
+		/// <summary>Finds a node by its glTF name</summary>
+		/// <returns>The first matching node index, or SIZE_MAX if absent</returns>
+		size_t FindNode( std::string_view sName ) const;
+
+		/// <summary>Offsets the node's sampled translation in parent space</summary>
+		/// <param name="offset">Translation offset (a zero vector clears it)</param>
+		void SetNodeOffset( size_t unNodeIndex, const XrVector3f &offset );
 
 		void Deform( std::vector< SMeshVertex > &outVertices ) const;
 
@@ -73,6 +91,17 @@ namespace xrlib
 		const std::vector< SMorphVertex > &GetMorphVertices() const { return m_vecMorphVertices; }
 		const std::vector< SMorphDelta > &GetMorphDeltas() const { return m_vecMorphDeltas; }
 		const std::vector< float > &GetMorphWeights() const { return m_vecMorphWeights; }
+
+		/// <summary>Sets the model's morph weights directly</summary>
+		/// <returns>False if the count differs from GetMorphWeights().size() (existing weights are kept)</returns>
+		bool SetMorphWeights( const std::vector< float > &weights )
+		{
+			if ( weights.size() != m_vecMorphWeights.size() )
+				return false;
+
+			m_vecMorphWeights = weights;
+			return true;
+		}
 
 	  private:
 		struct SNode
@@ -109,6 +138,8 @@ namespace xrlib
 		};
 
 		std::vector< SNode > m_vecNodes;
+		std::vector< std::string > m_vecNodeNames;
+		std::vector< XrVector3f > m_vecNodeOffsets;
 		std::vector< std::variant< fastgltf::TRS, fastgltf::math::fmat4x4 > > m_vecPose;
 		std::vector< size_t > m_vecNodeOrder;
 		std::vector< size_t > m_vecParents;

@@ -35,6 +35,8 @@ namespace xrlib
 		uint32_t mipLevels = 1;
 		bool anisotropyEnable = true;
 		float maxAnisotropy = 16.0f;
+
+		bool operator==( const STextureSamplerConfig & ) const = default;
 	};
 
 	enum class ETextureType
@@ -70,6 +72,7 @@ namespace xrlib
 		VkImageView view = VK_NULL_HANDLE;
 		VkImageView srgbView = VK_NULL_HANDLE; // Optional color view sharing the same image allocation
 		VkSampler sampler = VK_NULL_HANDLE;
+		bool shared = false; ///< Shared GPU resources are released by CGltf::DestroySharedTextures
 	};
 
 
@@ -91,6 +94,12 @@ namespace xrlib
 
 		// Six square 4-byte faces in Vulkan cube face order, the view is VK_IMAGE_VIEW_TYPE_CUBE
 		VkResult CreateCubeTextureFromData( STexture &outTexture, VkFormat format, const void *data, uint32_t size );
+
+		/// <summary>Creates a cubic 3D texture without mipmaps</summary>
+		/// <param name="data">Packed texels (x varies fastest, then y, then z)</param>
+		/// <param name="size">Texels per axis</param>
+		/// <remarks>The sampler uses linear filtering and clamps at the edges</remarks>
+		VkResult CreateVolumeTextureFromData( STexture &outTexture, VkFormat format, const void *data, uint32_t size );
 
 		VkResult CreateSampler( VkSampler &outSampler, VkDevice device, const STextureSamplerConfig &config );
 		void DestroyTexture( STexture &texture );

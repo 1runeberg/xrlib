@@ -45,6 +45,10 @@ namespace xrlib
 		std::vector< const char * > vecLayers;
 		std::vector< const char * > vecLogicalDeviceExtensions;
 
+		// Set when the app requests VK_EXT_fragment_density_map and the GPU supports it
+		bool bFragmentDensityMap = false;
+		bool bFragmentDensityMapNonSubsampled = false;
+
 		#ifdef XRVK_VULKAN_VALIDATION_ENABLE
 			const std::vector< const char * > m_vecValidationLayers = { "VK_LAYER_KHRONOS_validation" };
 			const std::vector< const char * > m_vecValidationExtensions = { VK_EXT_DEBUG_UTILS_EXTENSION_NAME };

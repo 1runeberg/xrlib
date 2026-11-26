@@ -42,6 +42,21 @@ namespace xrlib::FB
 
 		bool BSystemSupportsPassthrough();
 		bool BSystemSupportsColorPassthrough();
+
+		struct SCapabilities
+		{
+			XrPassthroughCapabilityFlagsFB flags = 0;
+			bool colorKnown = false;
+		};
+
+		/// <summary>Queries the system's passthrough capabilities (requires XR_FB_passthrough)</summary>
+		/// <param name="outCapabilities">Capability flags. Before revision 3, colorKnown stays false</param>
+		static XrResult GetSystemCapabilities( XrInstance xrInstance, XrSystemId xrSystemId, SCapabilities &outCapabilities );
+
+		/// <summary>Replaces the passthrough layer's style with a luminance-to-RGBA map</summary>
+		/// <param name="vecColors">XR_PASSTHROUGH_COLOR_MAP_MONO_SIZE_FB linear, unpremultiplied RGBA entries in [0, 1]</param>
+		/// <remarks>Preserves layer ownership and running state. The caller can release the map on return</remarks>
+		static XrResult SetColorMap( XrInstance xrInstance, XrPassthroughLayerFB xrLayer, const std::vector< XrColor4f > &vecColors, float fOpacity = 1.0f, XrColor4f xrEdgeColor = { 0.0f, 0.0f, 0.0f, 0.0f } );
 		
 		XrResult AddLayer(
 			XrSession session,

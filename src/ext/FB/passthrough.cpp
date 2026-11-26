@@ -97,22 +97,100 @@ namespace xrlib::FB
 		return xrResult;
 	}
 
-	bool CPassthrough::BSystemSupportsPassthrough() 
-	{ 
-		XrSystemPassthroughProperties2FB passthroughSystemProperties { XR_TYPE_SYSTEM_PASSTHROUGH_PROPERTIES2_FB };
-		XrSystemProperties systemProperties { XR_TYPE_SYSTEM_PROPERTIES, &passthroughSystemProperties };
+	XrResult CPassthrough::GetSystemCapabilities( XrInstance xrInstance, XrSystemId xrSystemId, SCapabilities &outCapabilities )
+	{
+		outCapabilities = {};
+		uint32_t unCount = 0;
+		XrResult xrResult = xrEnumerateInstanceExtensionProperties( nullptr, 0, &unCount, nullptr );
 
-		m_pInstance->GetXrSystemProperties( true, &systemProperties );
-		return ( passthroughSystemProperties.capabilities & XR_PASSTHROUGH_CAPABILITY_BIT_FB ) == XR_PASSTHROUGH_CAPABILITY_BIT_FB;	
+		if ( XR_FAILED( xrResult ) )
+			return xrResult;
+
+		std::vector< XrExtensionProperties > vecExtensions( unCount, { XR_TYPE_EXTENSION_PROPERTIES } );
+		xrResult = xrEnumerateInstanceExtensionProperties( nullptr, unCount, &unCount, vecExtensions.data() );
+
+		if ( XR_FAILED( xrResult ) )
+			return xrResult;
+
+		uint32_t unVersion = 0;
+
+		for ( const auto &extension : vecExtensions )
+		{
+			if ( std::strcmp( extension.extensionName, XR_FB_PASSTHROUGH_EXTENSION_NAME ) == 0 )
+				unVersion = extension.extensionVersion;
+		}
+
+		if ( unVersion == 0 )
+			return XR_ERROR_EXTENSION_NOT_PRESENT;
+
+		XrSystemProperties xrProperties { XR_TYPE_SYSTEM_PROPERTIES };
+
+		if ( unVersion >= 3 )
+		{
+			XrSystemPassthroughProperties2FB xrPassthrough { XR_TYPE_SYSTEM_PASSTHROUGH_PROPERTIES2_FB };
+			xrProperties.next = &xrPassthrough;
+			xrResult = xrGetSystemProperties( xrInstance, xrSystemId, &xrProperties );
+
+			if ( XR_SUCCEEDED( xrResult ) )
+				outCapabilities = { xrPassthrough.capabilities, true };
+		}
+		else
+		{
+			XrSystemPassthroughPropertiesFB xrPassthrough { XR_TYPE_SYSTEM_PASSTHROUGH_PROPERTIES_FB };
+			xrProperties.next = &xrPassthrough;
+			xrResult = xrGetSystemProperties( xrInstance, xrSystemId, &xrProperties );
+
+			if ( XR_SUCCEEDED( xrResult ) && xrPassthrough.supportsPassthrough )
+				outCapabilities.flags = XR_PASSTHROUGH_CAPABILITY_BIT_FB;
+		}
+
+		return xrResult;
 	}
 
-	bool CPassthrough::BSystemSupportsColorPassthrough() 
-	{ 
-		XrSystemPassthroughProperties2FB passthroughSystemProperties { XR_TYPE_SYSTEM_PASSTHROUGH_PROPERTIES2_FB };
-		XrSystemProperties systemProperties { XR_TYPE_SYSTEM_PROPERTIES, &passthroughSystemProperties };
+	bool CPassthrough::BSystemSupportsPassthrough()
+	{
+		SCapabilities capabilities;
+		return m_pInstance && XR_SUCCEEDED( GetSystemCapabilities( m_xrInstance, m_pInstance->GetXrSystemId(), capabilities ) ) && ( capabilities.flags & XR_PASSTHROUGH_CAPABILITY_BIT_FB ) != 0;
+	}
 
-		m_pInstance->GetXrSystemProperties( true, &systemProperties );
-		return ( passthroughSystemProperties.capabilities & XR_PASSTHROUGH_CAPABILITY_COLOR_BIT_FB ) == XR_PASSTHROUGH_CAPABILITY_COLOR_BIT_FB;			
+	bool CPassthrough::BSystemSupportsColorPassthrough()
+	{
+		SCapabilities capabilities;
+		return m_pInstance && XR_SUCCEEDED( GetSystemCapabilities( m_xrInstance, m_pInstance->GetXrSystemId(), capabilities ) ) && capabilities.colorKnown && ( capabilities.flags & XR_PASSTHROUGH_CAPABILITY_COLOR_BIT_FB ) != 0;
+	}
+
+	XrResult CPassthrough::SetColorMap( XrInstance xrInstance, XrPassthroughLayerFB xrLayer, const std::vector< XrColor4f > &vecColors, float fOpacity, XrColor4f xrEdgeColor )
+	{
+		const auto Valid = []( float value ) { return std::isfinite( value ) && value >= 0.0f && value <= 1.0f; };
+		const auto ValidColor = [ & ]( const XrColor4f &color ) { return Valid( color.r ) && Valid( color.g ) && Valid( color.b ) && Valid( color.a ); };
+
+		if ( vecColors.size() != XR_PASSTHROUGH_COLOR_MAP_MONO_SIZE_FB || !Valid( fOpacity ) || !ValidColor( xrEdgeColor ) )
+			return XR_ERROR_VALIDATION_FAILURE;
+
+		XrPassthroughColorMapMonoToRgbaFB xrMap { XR_TYPE_PASSTHROUGH_COLOR_MAP_MONO_TO_RGBA_FB };
+
+		for ( size_t i = 0; i < vecColors.size(); ++i )
+		{
+			if ( !ValidColor( vecColors[ i ] ) )
+				return XR_ERROR_VALIDATION_FAILURE;
+
+			xrMap.textureColorMap[ i ] = vecColors[ i ];
+		}
+
+		PFN_xrPassthroughLayerSetStyleFB setStyle = nullptr;
+		const XrResult xrResult = xrGetInstanceProcAddr( xrInstance, "xrPassthroughLayerSetStyleFB", reinterpret_cast< PFN_xrVoidFunction * >( &setStyle ) );
+
+		if ( XR_FAILED( xrResult ) )
+			return xrResult;
+
+		if ( !setStyle )
+			return XR_ERROR_FUNCTION_UNSUPPORTED;
+
+		XrPassthroughStyleFB xrStyle { XR_TYPE_PASSTHROUGH_STYLE_FB };
+		xrStyle.next = &xrMap;
+		xrStyle.textureOpacityFactor = fOpacity;
+		xrStyle.edgeColor = xrEdgeColor;
+		return setStyle( xrLayer, &xrStyle );
 	}
 
 	XrResult CPassthrough::AddLayer( 

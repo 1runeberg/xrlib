@@ -70,6 +70,7 @@ The following CMake options are available:
     - `EXCLUDE_EXT_HAND_TRACKING`: Exclude hand tracking extension (default: OFF)
     - `EXCLUDE_FB_DISPLAY_REFRESH`: Exclude display refresh rate extension (default: OFF)
     - `EXCLUDE_FB_PASSTHROUGH`: Exclude passthrough extension (default: OFF)
+    - `EXCLUDE_META_PASSTHROUGH_COLOR_LUT`: Exclude the passthrough colour lookup table extension (default: OFF)
 
 Excluding an extension also excludes the ones that depend on it.
 

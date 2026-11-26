@@ -15,7 +15,13 @@
 #include <stb/stb_image.h>
 #include <fastgltf/core.hpp>
 #include <fastgltf/tools.hpp>
+#include <algorithm>
 #include <limits>
+#include <mutex>
+#include <unordered_map>
+#include <unordered_set>
+
+#include <xrvk/detail/shared_texture_uploads.hpp>
 #include <numeric>
 #include <span>
 #include <chrono>
@@ -610,18 +616,96 @@ namespace xrlib
 		}
 	}
 
+	// Models with identical texture bytes share the uploaded image and sampler
+	namespace
+	{
+		constexpr uint64_t kFnvPrime64 = 1099511628211ull;
+		constexpr uint64_t kFnvOffsetBasis64 = 14695981039346656037ull;
+
+		struct SSharedTexture
+		{
+			STexture texture;
+			uint64_t uploadGroup;
+		};
+
+		struct SDeviceTextures
+		{
+			std::unordered_multimap< uint64_t, SSharedTexture > textures;
+			std::unordered_set< VkImage > pending;
+		};
+
+		std::mutex g_sharedTexturesMutex;
+		std::unordered_map< VkDevice, SDeviceTextures > g_sharedTextures;
+		std::atomic< uint64_t > g_nextUploadGroup { 0 };
+
+		uint64_t HashBytes( uint64_t hash, const void *bytes, size_t size )
+		{
+			const auto *p = static_cast< const uint8_t * >( bytes );
+			for ( size_t i = 0; i < size; ++i )
+				hash = ( hash ^ p[ i ] ) * kFnvPrime64;
+
+			return hash;
+		}
+
+		bool MatchesTexture( const STexture &cached, const STexture &texture, bool srgbView )
+		{
+			return cached.width == texture.width && cached.height == texture.height && cached.format == texture.format && ( cached.srgbView != VK_NULL_HANDLE ) == srgbView && cached.samplerConfig == texture.samplerConfig &&
+				   cached.mips == texture.mips && cached.data == texture.data;
+		}
+	} // namespace
+
+	void detail::CompleteSharedTextureUploads( VkDevice device, std::span< const VkImage > images )
+	{
+		std::lock_guard lock( g_sharedTexturesMutex );
+		const auto found = g_sharedTextures.find( device );
+		if ( found != g_sharedTextures.end() )
+			for ( VkImage image : images )
+				found->second.pending.erase( image );
+	}
+
+	void CGltf::DestroySharedTextures( VkDevice device )
+	{
+		std::lock_guard lock( g_sharedTexturesMutex );
+		const auto found = g_sharedTextures.find( device );
+		if ( found == g_sharedTextures.end() )
+			return;
+
+		for ( auto &[ key, entry ] : found->second.textures )
+		{
+			const auto &texture = entry.texture;
+			if ( texture.view )
+				vkDestroyImageView( device, texture.view, nullptr );
+			if ( texture.srgbView )
+				vkDestroyImageView( device, texture.srgbView, nullptr );
+			if ( texture.image )
+				vkDestroyImage( device, texture.image, nullptr );
+			if ( texture.sampler )
+				vkDestroySampler( device, texture.sampler, nullptr );
+			if ( texture.memory )
+				vkFreeMemory( device, texture.memory, nullptr );
+		}
+		g_sharedTextures.erase( found );
+	}
+
 	void CGltf::ParseTextures( CRenderModel *outRenderModel, VkCommandPool commandPool, const SGltfModel &model, bool deferUploads )
 	{
 		if ( model.asset.textures.size() < 1 )
 			return;
 
+		const uint64_t uploadGroup = ++g_nextUploadGroup;
 		const size_t firstTexture = outRenderModel->textures.size();
 		outRenderModel->textures.reserve( firstTexture + model.asset.textures.size() );
 		for ( const auto &gltfTexture : model.asset.textures )
 		{
 			outRenderModel->textures.emplace_back();
-			ParseTexture( &outRenderModel->textures.back(), commandPool, model, gltfTexture, deferUploads );
+			ParseTexture( &outRenderModel->textures.back(), commandPool, model, gltfTexture, deferUploads, uploadGroup );
 		}
+
+		const size_t unprepared = std::count_if(
+			outRenderModel->textures.begin() + firstTexture, outRenderModel->textures.end(), []( const STexture &texture ) { return texture.view && texture.samplerConfig.mipLevels < 2 && ( texture.width > 1 || texture.height > 1 ); } );
+		if ( unprepared )
+			LogWarning( XRLIB_NAME, "%zu of %zu textures have no mipmaps, so they'll sample slowly when small on screen. Prepare the model with xrvk-tools gltf", unprepared, outRenderModel->textures.size() - firstTexture );
+
 		if ( !deferUploads && m_options.batchTextureUploads )
 		{
 			std::vector< vkutils::SImageUpload > uploads;
@@ -635,7 +719,7 @@ namespace xrlib
 		}
 	}
 
-	void CGltf::ParseTexture( STexture *outTexture, VkCommandPool commandPool, const SGltfModel &model, const fastgltf::Texture &gltfTexture, bool deferUploads )
+	void CGltf::ParseTexture( STexture *outTexture, VkCommandPool commandPool, const SGltfModel &model, const fastgltf::Texture &gltfTexture, bool deferUploads, uint64_t uploadGroup )
 	{
 		// Get the image data
 		if ( !gltfTexture.imageIndex || *gltfTexture.imageIndex >= model.images.size() )
@@ -762,6 +846,40 @@ namespace xrlib
 			const VkFormat srgbFormat = colorTexture ? vkutils::GetSrgbFormat( outTexture->format ) : VK_FORMAT_UNDEFINED;
 			const bool srgbView = srgbFormat != VK_FORMAT_UNDEFINED;
 
+			const VkDevice device = m_pSession->GetVulkan()->GetVkLogicalDevice();
+			auto &sampler = outTexture->samplerConfig;
+			sampler.maxAnisotropy = std::min( sampler.maxAnisotropy, std::max( m_options.maxAnisotropy, 1.f ) );
+			sampler.anisotropyEnable = sampler.anisotropyEnable && sampler.maxAnisotropy > 1.f;
+
+			uint64_t sharedKey = 0;
+			if ( m_options.shareTextures )
+			{
+				sharedKey = HashBytes( kFnvOffsetBasis64, outTexture->data.data(), outTexture->data.size() );
+				std::lock_guard lock( g_sharedTexturesMutex );
+				auto &cache = g_sharedTextures[ device ];
+				const auto [ first, last ] = cache.textures.equal_range( sharedKey );
+				for ( auto it = first; it != last; ++it )
+				{
+					const auto &entry = it->second;
+					const auto &texture = entry.texture;
+					if ( entry.uploadGroup != uploadGroup && cache.pending.contains( texture.image ) )
+						continue;
+
+					if ( !MatchesTexture( texture, *outTexture, srgbView ) )
+						continue;
+
+					outTexture->image = texture.image;
+					outTexture->memory = texture.memory;
+					outTexture->view = texture.view;
+					outTexture->srgbView = texture.srgbView;
+					outTexture->sampler = texture.sampler;
+					outTexture->shared = true;
+					outTexture->data.clear();
+					outTexture->mips.clear();
+					return;
+				}
+			}
+
 			// Prepared mobile textures need ASTC, bail out with a clear error rather than failing image creation
 			if ( image.compressedFormat != VK_FORMAT_UNDEFINED )
 			{
@@ -818,8 +936,8 @@ namespace xrlib
 			samplerInfo.addressModeU = outTexture->samplerConfig.addressModeU;
 			samplerInfo.addressModeV = outTexture->samplerConfig.addressModeV;
 			samplerInfo.addressModeW = outTexture->samplerConfig.addressModeW;
-			samplerInfo.anisotropyEnable = outTexture->samplerConfig.anisotropyEnable ? VK_TRUE : VK_FALSE;
-			samplerInfo.maxAnisotropy = outTexture->samplerConfig.maxAnisotropy;
+			samplerInfo.maxAnisotropy = sampler.maxAnisotropy;
+			samplerInfo.anisotropyEnable = sampler.anisotropyEnable;
 			samplerInfo.borderColor = VK_BORDER_COLOR_FLOAT_OPAQUE_WHITE;
 			samplerInfo.unnormalizedCoordinates = VK_FALSE;
 			samplerInfo.compareEnable = VK_FALSE;
@@ -829,6 +947,25 @@ namespace xrlib
 			samplerInfo.maxLod = outTexture->samplerConfig.maxLod;
 
 			VK_CHECK_RESULT( vkCreateSampler( m_pSession->GetVulkan()->GetVkLogicalDevice(), &samplerInfo, nullptr, &outTexture->sampler ) );
+
+			if ( m_options.shareTextures )
+			{
+				std::lock_guard lock( g_sharedTexturesMutex );
+				auto &cache = g_sharedTextures[ device ];
+				auto entry = cache.textures.emplace( sharedKey, SSharedTexture { *outTexture, uploadGroup } );
+				try
+				{
+					if ( deferUploads || m_options.batchTextureUploads )
+						cache.pending.insert( outTexture->image );
+				}
+				catch ( ... )
+				{
+					cache.textures.erase( entry );
+					throw;
+				}
+
+				outTexture->shared = true;
+			}
 		}
 	}
 

@@ -179,8 +179,21 @@ namespace xrlib
 		return XR_SUCCESS;
 	}
 
-	XrResult CSession::Poll( XrEventDataBaseHeader *outEventData ) 
-	{ 
+	XrResult CSession::Poll( XrEventDataBaseHeader *outEventData )
+	{
+		if ( !outEventData )
+			return XR_ERROR_VALIDATION_FAILURE;
+
+		XrEventDataBuffer event;
+		const XrResult result = Poll( event );
+		if ( result == XR_SUCCESS )
+			outEventData->type = event.type;
+
+		return result;
+	}
+
+	XrResult CSession::Poll( XrEventDataBuffer &outEvent )
+	{
         #ifdef XR_USE_PLATFORM_ANDROID
 			// For android we need in addition, to poll android events to proceed to the session ready state
 			while ( true )
@@ -213,9 +226,8 @@ namespace xrlib
 		if ( result != XR_SUCCESS )
 			return result;
 
-		// Internal event processing
-		outEventData->type = xrEventDataBuffer.type;
-		outEventData = reinterpret_cast< XrEventDataBaseHeader* >( &xrEventDataBuffer );
+		outEvent = xrEventDataBuffer;
+		const auto *outEventData = reinterpret_cast< const XrEventDataBaseHeader * >( &outEvent );
 
 		if ( outEventData->type == XR_TYPE_EVENT_DATA_EVENTS_LOST )
 		{

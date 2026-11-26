@@ -60,7 +60,11 @@ namespace xrlib
 		XrResult CreateHmdSpace( XrPosef referencePose, void *pNext = nullptr );
 		
 		XrResult Start( void *pOtherBeginInfo = nullptr);
+		/// <summary>Returns the next event's type</summary>
 		XrResult Poll( XrEventDataBaseHeader *outEventData );
+
+		/// <summary>Returns the next event with its full payload</summary>
+		XrResult Poll( XrEventDataBuffer &outEvent );
 		XrResult End( bool bRequestToExit = false );
 
 		XrResult StartFrame( XrFrameState* pFrameState, void *pWaitFrameNext = nullptr, void *pBeginFrameNext = nullptr );

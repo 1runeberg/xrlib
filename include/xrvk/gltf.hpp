@@ -122,6 +122,8 @@ namespace xrlib
 		uint32_t imageDecodeWorkers = 4; // Maximum concurrent image readers/decoders; 1 selects serial decoding
 		bool batchTextureUploads = true; // Submit texture transfers together instead of one image at a time
 		std::string textureDirectory;	 // Prepared KTX2 directory for this asset (filesystem or Android assets); requires one image-N.ktx2 per glTF image
+		float maxAnisotropy = 16.f;		 ///< Maximum texture anisotropy (1 disables it)
+		bool shareTextures = true;		 ///< Reuse the image and sampler across models with identical texture bytes
 
 		// Called synchronously on the loading thread, copy any state needed by another thread
 		std::function< void( EGltfLoadStage ) > onProgress;
@@ -156,6 +158,11 @@ namespace xrlib
 		// Upload every populated texture before binding materials or drawing the model
 		void PrepareModel( CRenderModel *outRenderModel, SGltfModel *pModel );
 
+		/// <summary>Releases shared textures owned by the device</summary>
+		/// <param name="device">The Vulkan device to clear</param>
+		/// <remarks>Call after the GPU has finished with every model using those textures</remarks>
+		static void DestroySharedTextures( VkDevice device );
+
 	  private:
 		CSession *m_pSession = nullptr;
 		SGltfLoadOptions m_options;
@@ -179,7 +186,7 @@ namespace xrlib
 			size_t nodeIndex = SIZE_MAX );
 
 		void ParseTextures( CRenderModel *outRenderModel, VkCommandPool commandPool, const SGltfModel &model, bool deferUploads = false );
-		void ParseTexture( STexture *outTexture, VkCommandPool commandPool, const SGltfModel &model, const fastgltf::Texture &gltfTexture, bool deferUploads = false );
+		void ParseTexture( STexture *outTexture, VkCommandPool commandPool, const SGltfModel &model, const fastgltf::Texture &gltfTexture, bool deferUploads, uint64_t uploadGroup );
 		void IdentifyTextureTypes( std::vector< STexture > &textures, const fastgltf::Asset &model );
 
 		void ParseModelData( CRenderModel *outRenderModel, SGltfModel *pModel );

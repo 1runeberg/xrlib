@@ -25,7 +25,7 @@ namespace xrlib::tools
 		namespace fs = std::filesystem;
 
 		// Bump when prepared outputs change for the same inputs and ktx version
-		constexpr std::string_view k_PreparedFormat = "xrvk gltf ktx2 2";
+		constexpr std::string_view k_PreparedFormat = "xrvk gltf ktx2 3";
 		constexpr std::array< uint8_t, 8 > k_PngSignature { 0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a };
 
 		struct SManifest
@@ -136,6 +136,250 @@ namespace xrlib::tools
 
 			json += "\n  }\n}\n";
 			WriteFile( path, { reinterpret_cast< const uint8_t * >( json.data() ), json.size() } );
+		}
+
+		uint32_t Read32( std::span< const uint8_t > bytes, size_t offset )
+		{
+			return static_cast< uint32_t >( bytes[ offset ] ) | static_cast< uint32_t >( bytes[ offset + 1 ] ) << 8 | static_cast< uint32_t >( bytes[ offset + 2 ] ) << 16 | static_cast< uint32_t >( bytes[ offset + 3 ] ) << 24;
+		}
+
+		void Append32( std::vector< uint8_t > &bytes, uint32_t value )
+		{
+			for ( int shift = 0; shift < 32; shift += 8 )
+				bytes.push_back( static_cast< uint8_t >( value >> shift ) );
+		}
+
+		// Replaces existing fields and appends missing ones
+		std::string WriteObject( simdjson::dom::object object, const std::map< std::string, std::string, std::less<> > &replacements )
+		{
+			std::string json = "{";
+			std::set< std::string, std::less<> > written;
+			for ( const auto field : object )
+			{
+				const auto replacement = replacements.find( field.key );
+				json += ( json.size() > 1 ? "," : "" ) + JsonString( field.key ) + ":" + ( replacement != replacements.end() ? replacement->second : simdjson::to_string( field.value ) );
+				written.emplace( field.key );
+			}
+
+			for ( const auto &[ key, value ] : replacements )
+				if ( !written.contains( key ) )
+					json += ( json.size() > 1 ? "," : "" ) + JsonString( key ) + ":" + value;
+
+			return json + "}";
+		}
+
+		// Replace embedded images with a shared 1x1 PNG when KTX2 sidecars supply the textures.
+		// Preserve view indices and leave unrecognised layouts intact
+		std::vector< uint8_t > StripEmbeddedImages( std::span< const uint8_t > glb )
+		{
+			static constexpr std::array< uint8_t, 67 > k_PlaceholderPng { 0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00,
+																		  0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1f, 0x15, 0xc4, 0x89, 0x00, 0x00, 0x00, 0x0a, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9c, 0x63, 0x00, 0x01,
+																		  0x00, 0x00, 0x05, 0x00, 0x01, 0x0d, 0x0a, 0x2d, 0xb4, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82 };
+			const std::vector< uint8_t > unchanged( glb.begin(), glb.end() );
+
+			if ( glb.size() < 28 || Read32( glb, 0 ) != 0x46546c67 || Read32( glb, 16 ) != 0x4e4f534a )
+				return unchanged;
+
+			const size_t jsonLength = Read32( glb, 12 );
+			const size_t binHeader = 20 + jsonLength;
+			if ( binHeader + 8 > glb.size() || Read32( glb, binHeader + 4 ) != 0x004e4942 || Read32( glb, binHeader ) > glb.size() - binHeader - 8 )
+				return unchanged;
+
+			const std::span< const uint8_t > bin = glb.subspan( binHeader + 8, Read32( glb, binHeader ) );
+
+			simdjson::dom::parser parser;
+			simdjson::dom::object root;
+			simdjson::dom::array images, views;
+			if ( parser.parse( reinterpret_cast< const char * >( glb.data() + 20 ), jsonLength ).get( root ) || root[ "images" ].get( images ) || root[ "bufferViews" ].get( views ) )
+				return unchanged;
+
+			// Keep buffer views used by accessors, including sparse indices and values
+			std::set< uint64_t > kept, stripped;
+			simdjson::dom::array accessors;
+			if ( !root[ "accessors" ].get( accessors ) )
+			{
+				for ( const auto accessor : accessors )
+				{
+					uint64_t index = 0;
+					if ( !accessor[ "bufferView" ].get( index ) )
+						kept.insert( index );
+
+					for ( const char *part : { "indices", "values" } )
+						if ( !accessor.at_pointer( std::string( "/sparse/" ) + part + "/bufferView" ).get( index ) )
+							kept.insert( index );
+				}
+			}
+
+			for ( const auto image : images )
+			{
+				uint64_t index = 0;
+				if ( !image[ "bufferView" ].get( index ) && !kept.contains( index ) )
+					stripped.insert( index );
+			}
+
+			struct SView
+			{
+				uint64_t offset = 0, length = 0;
+				bool bBin = false;
+			};
+
+			std::vector< SView > ranges;
+			for ( const auto view : views )
+			{
+				SView range;
+				uint64_t buffer = 0;
+				if ( const auto error = view[ "byteOffset" ].get( range.offset ); error && error != simdjson::NO_SUCH_FIELD )
+					return unchanged;
+
+				if ( view[ "byteLength" ].get( range.length ) || view[ "buffer" ].get( buffer ) || view.at_key( "extensions" ).error() != simdjson::NO_SUCH_FIELD )
+					return unchanged;
+
+				range.bBin = buffer == 0;
+				if ( range.bBin && ( range.offset > bin.size() || range.length > bin.size() - range.offset ) )
+					return unchanged;
+
+				ranges.push_back( range );
+			}
+
+			if ( stripped.empty() || *stripped.rbegin() >= ranges.size() || std::any_of( stripped.begin(), stripped.end(), [ & ]( uint64_t index ) { return !ranges[ index ].bBin; } ) )
+				return unchanged;
+
+			// Remove multiples of 16 bytes to preserve alignment of later views
+			std::vector< std::pair< uint64_t, uint64_t > > spans;
+			for ( const uint64_t index : stripped )
+				spans.emplace_back( ranges[ index ].offset, ranges[ index ].offset + ranges[ index ].length );
+
+			std::sort( spans.begin(), spans.end() );
+
+			std::vector< std::pair< uint64_t, uint64_t > > merged;
+			for ( const auto &span : spans )
+			{
+				if ( !merged.empty() && span.first <= merged.back().second )
+					merged.back().second = std::max( merged.back().second, span.second );
+				else
+					merged.push_back( span );
+			}
+
+			for ( auto &span : merged )
+				span.second = span.first + ( span.second - span.first ) / 16 * 16;
+
+			for ( size_t index = 0; index < ranges.size(); ++index )
+			{
+				const SView &range = ranges[ index ];
+				if ( !range.bBin || stripped.contains( index ) )
+					continue;
+
+				for ( const auto &span : merged )
+					if ( range.offset < span.second && range.offset + range.length > span.first )
+						return unchanged;
+			}
+
+			auto Shifted = [ & ]( uint64_t offset )
+			{
+				uint64_t removed = 0;
+				for ( const auto &span : merged )
+					if ( span.second <= offset )
+						removed += span.second - span.first;
+
+				return offset - removed;
+			};
+
+			std::vector< uint8_t > packed;
+			uint64_t cursor = 0;
+			for ( const auto &span : merged )
+			{
+				packed.insert( packed.end(), bin.begin() + cursor, bin.begin() + span.first );
+				cursor = span.second;
+			}
+
+			packed.insert( packed.end(), bin.begin() + cursor, bin.end() );
+			const uint64_t aligned = ( static_cast< uint64_t >( packed.size() ) + 15 ) & ~uint64_t { 15 };
+			if ( aligned > UINT32_MAX - k_PlaceholderPng.size() - 3 )
+				throw std::length_error( "Prepared GLB buffer exceeds its 32-bit length limit" );
+
+			packed.resize( static_cast< size_t >( aligned ) );
+
+			const uint64_t placeholder = packed.size();
+			packed.insert( packed.end(), k_PlaceholderPng.begin(), k_PlaceholderPng.end() );
+			packed.resize( ( packed.size() + 3 ) / 4 * 4 );
+
+			std::string json = "{";
+			for ( const auto field : root )
+			{
+				std::string value;
+				if ( field.key == "bufferViews" )
+				{
+					value = "[";
+					size_t index = 0;
+					for ( const auto view : views )
+					{
+						std::map< std::string, std::string, std::less<> > replacements;
+						if ( stripped.contains( index ) )
+							replacements = { { "byteOffset", std::to_string( placeholder ) }, { "byteLength", std::to_string( k_PlaceholderPng.size() ) } };
+						else if ( ranges[ index ].bBin )
+							replacements = { { "byteOffset", std::to_string( Shifted( ranges[ index ].offset ) ) } };
+
+						value += ( index++ ? "," : "" ) + WriteObject( view.get_object().value_unsafe(), replacements );
+					}
+
+					value += "]";
+				}
+				else if ( field.key == "buffers" )
+				{
+					value = "[";
+					size_t index = 0;
+					for ( const auto buffer : field.value.get_array().value_unsafe() )
+					{
+						std::map< std::string, std::string, std::less<> > replacements;
+						if ( index == 0 )
+							replacements = { { "byteLength", std::to_string( packed.size() ) } };
+
+						value += ( index++ ? "," : "" ) + WriteObject( buffer.get_object().value_unsafe(), replacements );
+					}
+
+					value += "]";
+				}
+				else if ( field.key == "images" )
+				{
+					value = "[";
+					size_t index = 0;
+					for ( const auto image : images )
+					{
+						uint64_t view = 0;
+						std::map< std::string, std::string, std::less<> > replacements;
+						if ( !image[ "bufferView" ].get( view ) && stripped.contains( view ) )
+							replacements = { { "mimeType", "\"image/png\"" } };
+
+						value += ( index++ ? "," : "" ) + WriteObject( image.get_object().value_unsafe(), replacements );
+					}
+
+					value += "]";
+				}
+				else
+					value = simdjson::to_string( field.value );
+
+				json += ( json.size() > 1 ? "," : "" ) + JsonString( field.key ) + ":" + value;
+			}
+
+			json += "}";
+			const uint64_t jsonSize = ( static_cast< uint64_t >( json.size() ) + 3 ) & ~uint64_t { 3 };
+			if ( jsonSize > UINT32_MAX - 28 || packed.size() > UINT32_MAX - 28 - jsonSize )
+				throw std::length_error( "Prepared GLB exceeds its 32-bit length limit" );
+
+			json.resize( static_cast< size_t >( jsonSize ), ' ' );
+
+			std::vector< uint8_t > result;
+			Append32( result, 0x46546c67 );
+			Append32( result, 2 );
+			Append32( result, static_cast< uint32_t >( 28 + json.size() + packed.size() ) );
+			Append32( result, static_cast< uint32_t >( json.size() ) );
+			Append32( result, 0x4e4f534a );
+			result.insert( result.end(), json.begin(), json.end() );
+			Append32( result, static_cast< uint32_t >( packed.size() ) );
+			Append32( result, 0x004e4942 );
+			result.insert( result.end(), packed.begin(), packed.end() );
+
+			return result;
 		}
 	} // namespace
 
@@ -364,7 +608,11 @@ namespace xrlib::tools
 
 			const fs::path destination = staging.path / path.lexically_relative( directory );
 			fs::create_directories( destination.parent_path() );
-			WriteFile( destination, data );
+
+			if ( path == source )
+				WriteFile( destination, StripEmbeddedImages( data ) );
+			else
+				WriteFile( destination, data );
 		}
 
 		SManifest manifest { fingerprint, version, {} };

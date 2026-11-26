@@ -168,21 +168,26 @@ namespace xrlib
 		return VK_SUCCESS;
 	}
 
-	VkResult CRenderModel::InitSkinning( VkDescriptorSetLayout layout, const XrMatrix4x4f &modelFromAsset )
+	VkResult CRenderModel::InitSkinning( VkDescriptorSetLayout layout, const XrMatrix4x4f &modelFromAsset, uint32_t unPoseCount )
 	{
-		if ( !pAnimation || !layout || m_pSkinningBuffer || m_vkSkinningPool )
+		if ( !pAnimation || !layout || m_pSkinningBuffer || m_vkSkinningPool || unPoseCount == 0 )
 			return VK_ERROR_INITIALIZATION_FAILED;
 
 		m_modelFromAsset = modelFromAsset;
 		pAnimation->GetSkinningVertices( vertices );
-		pAnimation->GetSkinningMatrices( m_vecSkinningMatrices );
+		pAnimation->GetSkinningMatrices( m_vecSampledMatrices );
 		const auto &morphVertices = pAnimation->GetMorphVertices();
 		const auto &morphDeltas = pAnimation->GetMorphDeltas();
 		const auto &morphWeights = pAnimation->GetMorphWeights();
-		const VkDeviceSize size = sizeof( XrMatrix4x4f ) * ( 1 + m_vecSkinningMatrices.size() );
+		m_unPoseCount = unPoseCount;
+		m_unPoseMatrixCount = m_vecSampledMatrices.size();
+		m_unMorphWeightCount = morphWeights.size();
+		m_vecSkinningMatrices.resize( m_unPoseMatrixCount * unPoseCount );
+		m_vecMorphWeights.resize( m_unMorphWeightCount * unPoseCount );
+		const VkDeviceSize size = sizeof( SSkinningHeader ) + sizeof( XrMatrix4x4f ) * m_vecSkinningMatrices.size();
 		const VkDeviceSize vertexSize = sizeof( SMorphVertex ) * ( 1 + morphVertices.size() );
 		const VkDeviceSize deltaSize = sizeof( SMorphDelta ) * std::max( size_t { 1 }, morphDeltas.size() );
-		const VkDeviceSize weightSize = sizeof( float ) * std::max( size_t { 1 }, morphWeights.size() );
+		const VkDeviceSize weightSize = sizeof( float ) * std::max( size_t { 1 }, m_vecMorphWeights.size() );
 		auto *pVulkan = m_pSession->GetVulkan();
 		const VkDevice device = pVulkan->GetVkLogicalDevice();
 		VkPhysicalDeviceProperties properties;
@@ -201,14 +206,18 @@ namespace xrlib
 		VK_CHECK_RETURN( InitMorphBuffer( m_pMorphVertexBuffer, vertexSize ) );
 		VK_CHECK_RETURN( InitMorphBuffer( m_pMorphDeltaBuffer, deltaSize ) );
 
-		// The pose and weights get a copy per frame in flight, the model-from-asset header stays fixed
+		// Duplicate poses and weights per frame in flight. The model-from-asset matrix is shared
+
+		// mat4 (16 floats x 4 bytes) + uvec4 (4 uints x 4 bytes) = 80 bytes
+		static_assert( sizeof( SSkinningHeader ) == 80, "skinning.glsl reads the header as a mat4 and a uvec4" );
+		const SSkinningHeader skinningHeader { modelFromAsset, static_cast< uint32_t >( m_unPoseMatrixCount ), unPoseCount };
 		m_unSkinningStride = m_pRenderInfo->GetStorageStride( size );
 		m_unMorphWeightStride = m_pRenderInfo->GetStorageStride( weightSize );
-		VK_CHECK_RETURN( m_pRenderInfo->CreateFrameBuffer( m_pSkinningBuffer, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, m_unSkinningStride, &modelFromAsset, sizeof( modelFromAsset ) ) );
+		VK_CHECK_RETURN( m_pRenderInfo->CreateFrameBuffer( m_pSkinningBuffer, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, m_unSkinningStride, &skinningHeader, sizeof( skinningHeader ) ) );
 		VK_CHECK_RETURN( m_pRenderInfo->CreateFrameBuffer( m_pMorphWeightBuffer, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, m_unMorphWeightStride ) );
 
-		// The header lets models without morphs bind small, valid dummy buffers
-		const SMorphVertex header { static_cast< uint32_t >( morphVertices.size() ), 0, 0, 0 };
+		// The header supplies the weight count even when a model binds dummy morph buffers
+		const SMorphVertex header { static_cast< uint32_t >( morphVertices.size() ), static_cast< uint32_t >( m_unMorphWeightCount ), 0, 0 };
 		auto *pVertices = static_cast< uint8_t * >( m_pMorphVertexBuffer->GetMappedData() );
 		std::memcpy( pVertices, &header, sizeof( header ) );
 		if ( !morphVertices.empty() )
@@ -216,8 +225,8 @@ namespace xrlib
 		if ( !morphDeltas.empty() )
 			std::memcpy( m_pMorphDeltaBuffer->GetMappedData(), morphDeltas.data(), morphDeltas.size() * sizeof( SMorphDelta ) );
 
-		m_unMorphWeightCount = morphWeights.size();
-		VK_CHECK_RETURN( UpdateSkinning() );
+		for ( uint32_t pose = 0; pose < unPoseCount; ++pose )
+			VK_CHECK_RETURN( UpdateSkinning( pose ) );
 
 		VkDescriptorPoolSize poolSize { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 4 * m_unFramesInFlight };
 		VkDescriptorPoolCreateInfo poolInfo { VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO };
@@ -258,17 +267,18 @@ namespace xrlib
 		return VK_SUCCESS;
 	}
 
-	VkResult CRenderModel::UpdateSkinning()
+	VkResult CRenderModel::UpdateSkinning( uint32_t unPose )
 	{
-		if ( !pAnimation || !m_pSkinningBuffer )
+		if ( !pAnimation || !m_pSkinningBuffer || unPose >= m_unPoseCount )
 			return VK_ERROR_INITIALIZATION_FAILED;
 
-		const auto count = m_vecSkinningMatrices.size();
-		pAnimation->GetSkinningMatrices( m_vecSkinningMatrices );
-		if ( m_vecSkinningMatrices.size() != count || pAnimation->GetMorphWeights().size() != m_unMorphWeightCount )
+		pAnimation->GetSkinningMatrices( m_vecSampledMatrices );
+		const auto &weights = pAnimation->GetMorphWeights();
+		if ( m_vecSampledMatrices.size() != m_unPoseMatrixCount || weights.size() != m_unMorphWeightCount )
 			return VK_ERROR_INITIALIZATION_FAILED;
 
-		m_vecMorphWeights = pAnimation->GetMorphWeights();
+		std::copy( m_vecSampledMatrices.begin(), m_vecSampledMatrices.end(), m_vecSkinningMatrices.begin() + unPose * m_unPoseMatrixCount );
+		std::copy( weights.begin(), weights.end(), m_vecMorphWeights.begin() + unPose * m_unMorphWeightCount );
 		m_flgDirtySkinningFrames = AllFrameBits();
 		return VK_SUCCESS;
 	}
@@ -319,9 +329,9 @@ namespace xrlib
 		if ( m_flgDirtySkinningFrames & frameBit )
 		{
 			auto *pSkinning = static_cast< uint8_t * >( m_pSkinningBuffer->GetMappedData() ) + m_unSkinningStride * unFrameIndex;
-			std::memcpy( pSkinning + sizeof( XrMatrix4x4f ), m_vecSkinningMatrices.data(), m_vecSkinningMatrices.size() * sizeof( XrMatrix4x4f ) );
+			std::memcpy( pSkinning + sizeof( SSkinningHeader ), m_vecSkinningMatrices.data(), m_vecSkinningMatrices.size() * sizeof( XrMatrix4x4f ) );
 			if ( m_unMorphWeightCount )
-				std::memcpy( static_cast< uint8_t * >( m_pMorphWeightBuffer->GetMappedData() ) + m_unMorphWeightStride * unFrameIndex, m_vecMorphWeights.data(), m_unMorphWeightCount * sizeof( float ) );
+				std::memcpy( static_cast< uint8_t * >( m_pMorphWeightBuffer->GetMappedData() ) + m_unMorphWeightStride * unFrameIndex, m_vecMorphWeights.data(), m_vecMorphWeights.size() * sizeof( float ) );
 
 			m_flgDirtySkinningFrames &= ~frameBit;
 		}
@@ -385,15 +395,15 @@ namespace xrlib
 		}
 	}
 
-	XrVector3f CRenderModel::GetSectionCenter( uint32_t unSection ) const
+	XrVector3f CRenderModel::GetSectionCenter( uint32_t unSection, uint32_t unPose ) const
 	{
 		const auto &bounds = m_vecSectionBounds.at( unSection );
 		auto lower = bounds.lower, upper = bounds.upper;
 
-		// Animate conservative boxes, vertex deformation stays in the GPU shader
+		// Transform conservative bounds on the CPU. Vertices are deformed on the GPU
 		for ( const auto &morph : bounds.morphs )
 		{
-			const float weight = pAnimation->GetMorphWeights().at( morph.weight );
+			const float weight = m_vecMorphWeights.at( unPose * m_unMorphWeightCount + morph.weight );
 			lower.x += std::min( morph.lower.x * weight, morph.upper.x * weight );
 			lower.y += std::min( morph.lower.y * weight, morph.upper.y * weight );
 			lower.z += std::min( morph.lower.z * weight, morph.upper.z * weight );
@@ -407,7 +417,7 @@ namespace xrlib
 			for ( const auto joint : bounds.joints )
 			{
 				XrMatrix4x4f transform;
-				XrMatrix4x4f_Multiply( &transform, &m_modelFromAsset, &m_vecSkinningMatrices.at( joint ) );
+				XrMatrix4x4f_Multiply( &transform, &m_modelFromAsset, &m_vecSkinningMatrices.at( unPose * m_unPoseMatrixCount + joint ) );
 				for ( uint32_t corner = 0; corner < 8; ++corner )
 				{
 					const XrVector3f local { corner & 1 ? upper.x : lower.x, corner & 2 ? upper.y : lower.y, corner & 4 ? upper.z : lower.z };
@@ -434,17 +444,24 @@ namespace xrlib
 		{
 			const auto &section = materialSections[ sectionIndex ];
 			const bool blend = materials.at( section.materialIndex ).getAlphaMode() == EAlphaMode::Blend;
-			// Keep opaque hardware instances together when they share the same winding
+			XrVector3f center = GetSectionCenter( sectionIndex, 0 );
+
+			// Group opaque instances with matching winding at the first instance's depth
 			if ( !blend && sharedWinding )
 			{
-				outDraws.push_back( { this, sectionIndex, UINT32_MAX, 0.f, false } );
+				XrVector3f world, left, right;
+				XrMatrix4x4f_TransformVector3f( &world, &instanceMatrices.front(), &center );
+				XrMatrix4x4f_TransformVector3f( &left, &renderInfo.state.eyeViewMatrices[ 0 ], &world );
+				XrMatrix4x4f_TransformVector3f( &right, &renderInfo.state.eyeViewMatrices[ 1 ], &world );
+				outDraws.push_back( { this, sectionIndex, UINT32_MAX, -( left.z + right.z ) * .5f, false } );
 				continue;
 			}
 
-			const XrVector3f center = GetSectionCenter( sectionIndex );
-
 			for ( uint32_t instance = 0; instance < GetInstanceCount(); ++instance )
 			{
+				if ( instance && instance < m_unPoseCount )
+					center = GetSectionCenter( sectionIndex, instance );
+
 				XrVector3f world, left, right;
 				XrMatrix4x4f_TransformVector3f( &world, &instanceMatrices[ instance ], &center );
 				XrMatrix4x4f_TransformVector3f( &left, &renderInfo.state.eyeViewMatrices[ 0 ], &world );
@@ -480,9 +497,6 @@ namespace xrlib
 			k_pcrSize, 
 			renderInfo.state.eyeVPs.data() );
 
-		// Set stencil reference
-		vkCmdSetStencilReference( commandBuffer, VK_STENCIL_FACE_FRONT_AND_BACK, 1 );
-
 		// Custom pipelines retain their caller-supplied state
 		uint32_t pipeline = graphicsPipelineIndex;
 		const auto variants = renderInfo.materialPipelines.find( pipeline );
@@ -493,7 +507,14 @@ namespace xrlib
 			const uint32_t variant = ( material.getAlphaMode() == EAlphaMode::Blend ? 1 : 0 ) | ( material.doubleSided ? 2 : 0 ) | ( mirrored ? 4 : 0 );
 			pipeline = variants->second[ variant ];
 		}
+
+		// Skip draws until the render thread collects the pipeline
+		if ( renderInfo.vecGraphicsPipelines[ pipeline ] == VK_NULL_HANDLE )
+			return;
+
 		vkCmdBindPipeline( commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, renderInfo.vecGraphicsPipelines[ pipeline ] );
+		vkCmdSetStencilReference( commandBuffer, VK_STENCIL_FACE_FRONT_AND_BACK, renderInfo.GetStencilReference( pipeline ) );
+
 		const uint32_t instanceCount = unInstance == UINT32_MAX ? GetInstanceCount() : 1;
 		const uint32_t firstInstance = unInstance == UINT32_MAX ? 0 : unInstance;
 

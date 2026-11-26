@@ -14,6 +14,8 @@
 #include <xrvk/vkutils.hpp>
 #include <numeric>
 
+#include <xrvk/detail/shared_texture_uploads.hpp>
+
 namespace vkutils
 {
 	VkCommandBuffer BeginSingleTimeCommands( VkDevice device, VkCommandPool commandPool ) 
@@ -301,10 +303,10 @@ namespace vkutils
 			if ( !block.bytes )
 				return VK_ERROR_FORMAT_NOT_SUPPORTED;
 
-			if ( !image.image || !image.width || !image.height || !image.layers )
+			if ( !image.image || !image.width || !image.height || !image.layers || !image.depth )
 				return VK_ERROR_INITIALIZATION_FAILED;
 
-			uint32_t width = image.width, height = image.height;
+			uint32_t width = image.width, height = image.height, depth = image.depth;
 			const size_t levels = image.mips.empty() ? 1 : image.mips.size();
 
 			for ( size_t level = 0; level < levels; ++level )
@@ -312,15 +314,16 @@ namespace vkutils
 				const SImageMip mip = image.mips.empty() ? SImageMip { 0, image.data.size() } : image.mips[ level ];
 
 				const VkDeviceSize blocksWide = ( width + block.width - 1 ) / block.width, blocksHigh = ( height + block.height - 1 ) / block.height;
-				if ( mip.offset > image.data.size() || mip.size > image.data.size() - mip.offset || mip.offset % std::lcm( 4u, block.bytes ) || mip.size / block.bytes / blocksWide / image.layers != blocksHigh ||
-					 mip.size % ( blocksWide * block.bytes * image.layers ) )
+				if ( mip.offset > image.data.size() || mip.size > image.data.size() - mip.offset || mip.offset % std::lcm( 4u, block.bytes ) || mip.size / block.bytes / blocksWide / image.layers / depth != blocksHigh ||
+					 mip.size % ( blocksWide * block.bytes * image.layers * depth ) )
 					return VK_ERROR_INITIALIZATION_FAILED;
 
-				if ( level + 1 < levels && width == 1 && height == 1 )
+				if ( level + 1 < levels && width == 1 && height == 1 && depth == 1 )
 					return VK_ERROR_INITIALIZATION_FAILED;
 
 				width = ( std::max )( 1u, width / 2 );
 				height = ( std::max )( 1u, height / 2 );
+				depth = (std::max) ( 1u, depth / 2 );
 			}
 
 			if ( size > UINT64_MAX - alignment || image.data.size() > UINT64_MAX - size - alignment )
@@ -376,17 +379,18 @@ namespace vkutils
 			vkCmdPipelineBarrier( m_commands, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &barrier );
 
 			std::vector< VkBufferImageCopy > copies( barrier.subresourceRange.levelCount );
-			uint32_t width = images[ i ].width, height = images[ i ].height;
+			uint32_t width = images[ i ].width, height = images[ i ].height, depth = images[ i ].depth;
 
 			for ( uint32_t level = 0; level < copies.size(); ++level )
 			{
 				auto &copy = copies[ level ];
 				copy.bufferOffset = offsets[ i ] + ( images[ i ].mips.empty() ? 0 : images[ i ].mips[ level ].offset );
 				copy.imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, level, 0, images[ i ].layers };
-				copy.imageExtent = { width, height, 1 };
+				copy.imageExtent = { width, height, depth };
 
 				width = ( std::max )( 1u, width / 2 );
 				height = ( std::max )( 1u, height / 2 );
+				depth = (std::max) ( 1u, depth / 2 );
 			}
 
 			vkCmdCopyBufferToImage( m_commands, m_buffer, images[ i ].image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, static_cast< uint32_t >( copies.size() ), copies.data() );
@@ -402,6 +406,10 @@ namespace vkutils
 
 		VkFenceCreateInfo fenceInfo { VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
 		VK_CHECK_RETURN( vkCreateFence( device, &fenceInfo, nullptr, &m_fence ) );
+
+		m_images.reserve( images.size() );
+		for ( const auto &image : images )
+			m_images.push_back( image.image );
 
 		m_prepared = true;
 		return VK_SUCCESS;
@@ -431,9 +439,7 @@ namespace vkutils
 			return m_result;
 
 		const auto result = vkGetFenceStatus( m_device, m_fence );
-		if ( result == VK_SUCCESS || result == VK_ERROR_DEVICE_LOST )
-			m_result = result;
-		return result;
+		return Finish( result );
 	}
 
 	VkResult CImageUpload::Wait()
@@ -442,8 +448,17 @@ namespace vkutils
 			return m_result;
 
 		const auto result = vkWaitForFences( m_device, 1, &m_fence, VK_TRUE, UINT64_MAX );
+		return Finish( result );
+	}
+
+	VkResult CImageUpload::Finish( VkResult result )
+	{
+		if ( result == VK_SUCCESS )
+			xrlib::detail::CompleteSharedTextureUploads( m_device, m_images );
+
 		if ( result == VK_SUCCESS || result == VK_ERROR_DEVICE_LOST )
 			m_result = result;
+
 		return result;
 	}
 

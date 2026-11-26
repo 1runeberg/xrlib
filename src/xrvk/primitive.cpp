@@ -77,11 +77,12 @@ namespace xrlib
 			k_pcrSize,
 			renderInfo.state.eyeVPs.data() );
 
-		// Set stencil reference
-		vkCmdSetStencilReference( commandBuffer, VK_STENCIL_FACE_FRONT_AND_BACK, 1 );
+		if ( renderInfo.vecGraphicsPipelines[ graphicsPipelineIndex ] == VK_NULL_HANDLE )
+			return;
 
 		// Bind the graphics pipeline for this shape
 		vkCmdBindPipeline( commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, renderInfo.vecGraphicsPipelines[ graphicsPipelineIndex ] );
+		vkCmdSetStencilReference( commandBuffer, VK_STENCIL_FACE_FRONT_AND_BACK, renderInfo.GetStencilReference( graphicsPipelineIndex ) );
 
 		// Bind shape's index and vertex buffers
 		vkCmdBindIndexBuffer( commandBuffer, GetIndexBuffer()->GetVkBuffer(), 0, VK_INDEX_TYPE_UINT16 );
@@ -198,11 +199,12 @@ namespace xrlib
 			k_pcrSize, 
 			renderInfo.state.eyeVPs.data() );
 
-		// Set stencil reference
-		vkCmdSetStencilReference( commandBuffer, VK_STENCIL_FACE_FRONT_AND_BACK, 1 );
+		if ( renderInfo.vecGraphicsPipelines[ graphicsPipelineIndex ] == VK_NULL_HANDLE )
+			return;
 
 		// Bind the graphics pipeline for this shape
 		vkCmdBindPipeline( commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, renderInfo.vecGraphicsPipelines[ graphicsPipelineIndex ] );
+		vkCmdSetStencilReference( commandBuffer, VK_STENCIL_FACE_FRONT_AND_BACK, renderInfo.GetStencilReference( graphicsPipelineIndex ) );
 
 		// Bind shape's index and vertex buffers
 		vkCmdBindIndexBuffer( commandBuffer, GetIndexBuffer()->GetVkBuffer(), 0, VK_INDEX_TYPE_UINT16 );
@@ -353,11 +355,12 @@ namespace xrlib
 		// Push constants
 		vkCmdPushConstants( commandBuffer, renderInfo.vecPipelineLayouts[ pipelineLayoutIndex ], VK_SHADER_STAGE_VERTEX_BIT, 0, k_pcrSize, renderInfo.state.eyeVPs.data() );
 
-		// Set stencil reference
-		vkCmdSetStencilReference( commandBuffer, VK_STENCIL_FACE_FRONT_AND_BACK, 1 );
+		if ( renderInfo.vecGraphicsPipelines[ graphicsPipelineIndex ] == VK_NULL_HANDLE )
+			return;
 
 		// Bind the graphics pipeline for this shape
 		vkCmdBindPipeline( commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, renderInfo.vecGraphicsPipelines[ graphicsPipelineIndex ] );
+		vkCmdSetStencilReference( commandBuffer, VK_STENCIL_FACE_FRONT_AND_BACK, renderInfo.GetStencilReference( graphicsPipelineIndex ) );
 
 		// Bind shape's index and vertex buffers
 		vkCmdBindIndexBuffer( commandBuffer, GetIndexBuffer()->GetVkBuffer(), 0, VK_INDEX_TYPE_UINT16 );

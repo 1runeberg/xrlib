@@ -15,6 +15,9 @@
 #include <xrlib/common.hpp>
 #include <xrlib/utility_functions.hpp>
 
+#include <algorithm>
+#include <cstring>
+
 
 namespace xrlib
 {
@@ -301,7 +304,48 @@ namespace xrlib
 			// Add multiview (required)
 			vkPhysicalDeviceFeatures.multiViewport = supportedFeatures.multiViewport;
 			vkPhysicalDeviceFeatures.sampleRateShading = supportedFeatures.sampleRateShading;
+
+			vkPhysicalDeviceFeatures.shaderClipDistance = supportedFeatures.shaderClipDistance;
 			vecLogicalDeviceExtensions.push_back( VK_KHR_MULTIVIEW_EXTENSION_NAME );
+
+			// Enable fragment density maps only when requested and supported
+			VkPhysicalDeviceFragmentDensityMapFeaturesEXT vkDensityMapFeatures { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_DENSITY_MAP_FEATURES_EXT };
+			auto itDensityMap = std::find_if( vecLogicalDeviceExtensions.begin(), vecLogicalDeviceExtensions.end(), []( const char *pccName ) { return std::strcmp( pccName, VK_EXT_FRAGMENT_DENSITY_MAP_EXTENSION_NAME ) == 0; } );
+
+			if ( itDensityMap != vecLogicalDeviceExtensions.end() )
+			{
+				uint32_t unExtensionCount = 0;
+				vkEnumerateDeviceExtensionProperties( m_vkPhysicalDevice, nullptr, &unExtensionCount, nullptr );
+
+				std::vector< VkExtensionProperties > vecDeviceExtensions( unExtensionCount );
+				vkEnumerateDeviceExtensionProperties( m_vkPhysicalDevice, nullptr, &unExtensionCount, vecDeviceExtensions.data() );
+
+				bool bSupported = std::any_of( vecDeviceExtensions.begin(), vecDeviceExtensions.end(), []( const VkExtensionProperties &extension ) { return std::strcmp( extension.extensionName, VK_EXT_FRAGMENT_DENSITY_MAP_EXTENSION_NAME ) == 0; } );
+
+				if ( bSupported )
+				{
+					VkPhysicalDeviceFeatures2 vkFeatures2 { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2 };
+					vkFeatures2.pNext = &vkDensityMapFeatures;
+					vkGetPhysicalDeviceFeatures2( m_vkPhysicalDevice, &vkFeatures2 );
+
+					vkDensityMapFeatures.fragmentDensityMapDynamic = VK_FALSE;
+					bSupported = vkDensityMapFeatures.fragmentDensityMap == VK_TRUE;
+				}
+
+				if ( bSupported )
+				{
+					vkDensityMapFeatures.pNext = pVkLogicalDeviceNext;
+					pVkLogicalDeviceNext = &vkDensityMapFeatures;
+
+					bFragmentDensityMap = true;
+					bFragmentDensityMapNonSubsampled = vkDensityMapFeatures.fragmentDensityMapNonSubsampledImages == VK_TRUE;
+				}
+				else
+				{
+					LogWarning( XRLIB_NAME, "%s isn't supported by this gpu, rendering without it", VK_EXT_FRAGMENT_DENSITY_MAP_EXTENSION_NAME );
+					vecLogicalDeviceExtensions.erase( itDensityMap );
+				}
+			}
 
 			std::vector< VkDeviceQueueCreateInfo > vecDeviceQueueCIs;
 			vecDeviceQueueCIs.push_back( vkDeviceQueueCI_Graphics );

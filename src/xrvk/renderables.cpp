@@ -244,10 +244,13 @@ namespace xrlib
 		if ( pDescriptors )
 			delete pDescriptors;
 
-		for ( auto &pipeline : vecGraphicsPipelines )
+		// Destroy each shared pipeline through its owner
+		for ( size_t i = 0; i < vecGraphicsPipelines.size(); ++i )
 		{
-			if ( pipeline != VK_NULL_HANDLE )
-				vkDestroyPipeline( m_device, pipeline, nullptr );
+			const bool alias = i < vecPipelineSources.size() && vecPipelineSources[ i ] != i;
+
+			if ( vecGraphicsPipelines[ i ] != VK_NULL_HANDLE && !alias )
+				vkDestroyPipeline( m_device, vecGraphicsPipelines[ i ], nullptr );
 		}
 
 		for ( auto &layout : vecPipelineLayouts )
@@ -263,10 +266,65 @@ namespace xrlib
 		return static_cast<uint16_t> ( vecPipelineLayouts.size() - 1 ); 
 	}
 
-	uint16_t CRenderInfo::AddNewPipeline( VkPipeline pipeline ) 
-	{ 
+	uint16_t CRenderInfo::AddNewPipeline( VkPipeline pipeline )
+	{
+		const uint32_t index = static_cast< uint32_t >( vecGraphicsPipelines.size() );
 		vecGraphicsPipelines.push_back( pipeline );
-		return static_cast<uint16_t> ( vecGraphicsPipelines.size() - 1 ); 
+		vecStencilReferences.resize( vecGraphicsPipelines.size(), 1 );
+
+		// Indices pushed outside AddNewPipeline own their pipelines too
+		while ( vecPipelineSources.size() < vecGraphicsPipelines.size() )
+			vecPipelineSources.push_back( static_cast< uint32_t >( vecPipelineSources.size() ) );
+
+		return static_cast< uint16_t >( index );
+	}
+
+	uint32_t CRenderInfo::AddPipelineAlias( uint32_t unSource, uint32_t unStencilReference )
+	{
+		assert( unSource < vecGraphicsPipelines.size() );
+
+		const auto Alias = [ & ]( uint32_t source )
+		{
+			const uint32_t owner = source < vecPipelineSources.size() ? vecPipelineSources[ source ] : source;
+			const uint32_t index = AddNewPipeline( vecGraphicsPipelines[ owner ] );
+			vecPipelineSources[ index ] = owner;
+			vecStencilReferences[ index ] = unStencilReference;
+			return index;
+		};
+
+		const uint32_t alias = Alias( unSource );
+		const auto variants = materialPipelines.find( unSource );
+
+		if ( variants == materialPipelines.end() )
+			return alias;
+
+		// Give each distinct material variant one alias
+		const std::array< uint32_t, 8 > sourceVariants = variants->second;
+		std::array< uint32_t, 8 > aliased {};
+
+		for ( size_t i = 0; i < sourceVariants.size(); ++i )
+		{
+			if ( sourceVariants[ i ] == unSource )
+			{
+				aliased[ i ] = alias;
+				continue;
+			}
+
+			const auto earlier = std::find( sourceVariants.begin(), sourceVariants.begin() + i, sourceVariants[ i ] );
+			aliased[ i ] = earlier != sourceVariants.begin() + i ? aliased[ earlier - sourceVariants.begin() ] : Alias( sourceVariants[ i ] );
+		}
+
+		materialPipelines[ alias ] = aliased;
+		return alias;
+	}
+
+	void CRenderInfo::SyncPipelineAliases()
+	{
+		for ( size_t i = 0; i < vecPipelineSources.size() && i < vecGraphicsPipelines.size(); ++i )
+		{
+			if ( vecPipelineSources[ i ] != i )
+				vecGraphicsPipelines[ i ] = vecGraphicsPipelines[ vecPipelineSources[ i ] ];
+		}
 	}
 
 	uint32_t CRenderInfo::AddNewRenderable( CRenderable *renderable ) 
@@ -447,4 +505,130 @@ namespace xrlib
 		}
 	}
 
+} // namespace xrlib
+
+namespace xrlib
+{
+	CDescriptorBinder::CDescriptorBinder( CSession *pSession, CRenderInfo *pRenderInfo, uint16_t pipelineLayoutIdx, uint32_t unSetIndex, VkDescriptorSet vkDescriptorSet )
+		: CRenderable( pSession, pRenderInfo, pipelineLayoutIdx, 0 )
+		, setIndex( unSetIndex )
+		, descriptorSet( vkDescriptorSet )
+	{
+		renderQueue = ERenderQueue::Background;
+	}
+
+	void CDescriptorBinder::Draw( const VkCommandBuffer commandBuffer, const CRenderInfo &renderInfo )
+	{
+		if ( descriptorSet == VK_NULL_HANDLE )
+			return;
+
+		vkCmdBindDescriptorSets( commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, renderInfo.vecPipelineLayouts[ pipelineLayoutIndex ], setIndex, 1, &descriptorSet, 0, nullptr );
+	}
+
+	CAppSetBinder::CAppSetBinder( CSession *pSession, CRenderInfo *pRenderInfo, uint16_t pipelineLayoutIdx, uint32_t unSetIndex, uint32_t unLayoutId )
+		: CDescriptorBinder( pSession, pRenderInfo, pipelineLayoutIdx, unSetIndex, VK_NULL_HANDLE )
+		, m_unLayoutId( unLayoutId )
+	{
+	}
+
+	VkResult CAppSetBinder::Init()
+	{
+		auto &manager = *m_pRenderInfo->pDescriptors;
+		const uint32_t unFrames = m_pRenderInfo->GetFramesInFlight();
+		uint32_t unPool = 0;
+		VK_CHECK_RETURN( manager.CreateDescriptorPool( unPool, m_unLayoutId, unFrames ) );
+		VK_CHECK_RETURN( manager.CreateDescriptorSets( m_vecFrameSets, m_unLayoutId, unPool, unFrames ) );
+
+		descriptorSet = m_vecFrameSets.front();
+		return VK_SUCCESS;
+	}
+
+	VkDescriptorType CAppSetBinder::BindingType( uint32_t unBinding ) const
+	{
+		for ( const auto &binding : m_pRenderInfo->pDescriptors->GetLayoutBindings( m_unLayoutId ) )
+			if ( binding.binding == unBinding && binding.count )
+				return binding.type;
+
+		return VK_DESCRIPTOR_TYPE_MAX_ENUM;
+	}
+
+	void CAppSetBinder::WriteBuffer( uint32_t unBinding, VkBuffer vkBuffer, VkDeviceSize unRange, VkDeviceSize unFrameStride )
+	{
+		const VkDescriptorType vkType = BindingType( unBinding );
+		if ( vkType != VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER && vkType != VK_DESCRIPTOR_TYPE_STORAGE_BUFFER && vkType != VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC && vkType != VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC )
+		{
+			LogError( XRLIB_NAME, "Binding %u doesn't accept a buffer", unBinding );
+			return;
+		}
+
+		for ( uint32_t i = 0; i < m_vecFrameSets.size(); ++i )
+		{
+			VkDescriptorBufferInfo bufferInfo { vkBuffer, unFrameStride * i, unRange };
+			VkWriteDescriptorSet write { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET };
+			write.dstSet = m_vecFrameSets[ i ];
+			write.dstBinding = unBinding;
+			write.descriptorCount = 1;
+			write.descriptorType = vkType;
+			write.pBufferInfo = &bufferInfo;
+			vkUpdateDescriptorSets( m_pSession->GetVulkan()->GetVkLogicalDevice(), 1, &write, 0, nullptr );
+		}
+
+		m_vecWrittenBindings.push_back( unBinding );
+	}
+
+	void CAppSetBinder::WriteImage( uint32_t unBinding, VkImageView vkView, VkSampler vkSampler )
+	{
+		if ( BindingType( unBinding ) != VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER )
+		{
+			LogError( XRLIB_NAME, "Binding %u doesn't accept a combined image sampler", unBinding );
+			return;
+		}
+
+		for ( const auto vkSet : m_vecFrameSets )
+		{
+			VkDescriptorImageInfo imageInfo { vkSampler, vkView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
+			VkWriteDescriptorSet write { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET };
+			write.dstSet = vkSet;
+			write.dstBinding = unBinding;
+			write.descriptorCount = 1;
+			write.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+			write.pImageInfo = &imageInfo;
+			vkUpdateDescriptorSets( m_pSession->GetVulkan()->GetVkLogicalDevice(), 1, &write, 0, nullptr );
+		}
+
+		m_vecWrittenBindings.push_back( unBinding );
+	}
+
+	VkResult CAppSetBinder::WritePlaceholders( VkDeviceSize unSize )
+	{
+		std::vector< uint32_t > vecUnwritten;
+
+		for ( const auto &binding : m_pRenderInfo->pDescriptors->GetLayoutBindings( m_unLayoutId ) )
+		{
+			const bool bBuffer = binding.type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER || binding.type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+
+			if ( bBuffer && std::find( m_vecWrittenBindings.begin(), m_vecWrittenBindings.end(), binding.binding ) == m_vecWrittenBindings.end() )
+				vecUnwritten.push_back( binding.binding );
+		}
+
+		if ( vecUnwritten.empty() )
+			return VK_SUCCESS;
+
+		std::vector< uint8_t > vecZeroes( unSize, 0 );
+		m_pPlaceholder = std::make_unique< CDeviceBuffer >( m_pSession );
+		VK_CHECK_RETURN( m_pPlaceholder->Init( VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, unSize, vecZeroes.data() ) );
+
+		for ( const auto unBinding : vecUnwritten )
+			WriteBuffer( unBinding, m_pPlaceholder->GetVkBuffer(), unSize );
+
+		return VK_SUCCESS;
+	}
+
+	VkResult CAppSetBinder::UpdateFrameBuffers( uint32_t unFrameIndex )
+	{
+		if ( unFrameIndex < m_vecFrameSets.size() )
+			descriptorSet = m_vecFrameSets[ unFrameIndex ];
+
+		return VK_SUCCESS;
+	}
 } // namespace xrlib

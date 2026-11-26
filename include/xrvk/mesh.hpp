@@ -210,12 +210,17 @@ namespace xrlib
 		// Vertices are copied into each frame in flight as it's recorded, the first call allocates those copies
 		VkResult UpdateVertexBuffer();
 
-		// Call before InitBuffers on an exclusively owned model with pAnimation
-		// Includes morph targets and requires the set 2 layout from a skinning-enabled PBR pipeline
-		VkResult InitSkinning( VkDescriptorSetLayout layout, const XrMatrix4x4f &modelFromAsset );
+		/// <summary>Initialises skinning and morph targets for an exclusively owned model with pAnimation</summary>
+		/// <param name="layout">Set 2 layout from a skinning-enabled PBR pipeline</param>
+		/// <param name="unPoseCount">Number of poses. Instances use their matching pose index (extra instances reuse the last pose)</param>
+		/// <remarks>Call before InitBuffers</remarks>
+		VkResult InitSkinning( VkDescriptorSetLayout layout, const XrMatrix4x4f &modelFromAsset, uint32_t unPoseCount = 1 );
 
-		// Call after sampling, the pose reaches each frame in flight as it's recorded
-		VkResult UpdateSkinning();
+		/// <summary>Stores the current animation sample at the given pose index</summary>
+		/// <remarks>Each frame in flight receives the pose when recorded</remarks>
+		VkResult UpdateSkinning( uint32_t unPose = 0 );
+
+		[[nodiscard]] uint32_t GetPoseCount() const { return m_unPoseCount; }
 
 		// Mesh data
 		const VkDeviceSize vertexOffsets[ 1 ] = { 0 };
@@ -227,7 +232,6 @@ namespace xrlib
 		std::vector< SMaterial > materials;
 		std::vector< SSkin > skins;
 
-		// Each render model owns its animation pose, GPU instances share that pose
 		std::unique_ptr< CAnimation > pAnimation;
 		std::vector< SMeshSection > materialSections;
 
@@ -248,7 +252,7 @@ namespace xrlib
 		};
 
 		void UpdateSectionBounds();
-		XrVector3f GetSectionCenter( uint32_t unSection ) const;
+		XrVector3f GetSectionCenter( uint32_t unSection, uint32_t unPose ) const;
 		std::vector< SSectionBounds > m_vecSectionBounds;
 
 		size_t m_unBufferedVertexCount = 0;
@@ -257,7 +261,16 @@ namespace xrlib
 		VkDeviceSize m_unVertexFrameSize = 0;
 		uint32_t m_flgDirtyVertexFrames = 0; // Frames still holding older vertices
 
-		// Pose and morph weights have a copy per frame in flight, morph vertices and deltas are shared
+		// Skinning buffer header, followed by all pose matrices
+		struct SSkinningHeader
+		{
+			XrMatrix4x4f modelFromAsset;
+			uint32_t poseMatrices = 0;
+			uint32_t poses = 1;
+			uint32_t padding[ 2 ] {};
+		};
+
+		// Each frame owns its poses and weights. Morph vertices and deltas are shared
 		XrMatrix4x4f m_modelFromAsset {};
 		std::unique_ptr< CDeviceBuffer > m_pSkinningBuffer;
 		std::unique_ptr< CDeviceBuffer > m_pMorphVertexBuffer;
@@ -265,9 +278,12 @@ namespace xrlib
 		std::unique_ptr< CDeviceBuffer > m_pMorphWeightBuffer;
 		VkDeviceSize m_unSkinningStride = 0;
 		VkDeviceSize m_unMorphWeightStride = 0;
-		size_t m_unMorphWeightCount = 0;
-		std::vector< XrMatrix4x4f > m_vecSkinningMatrices;
-		std::vector< float > m_vecMorphWeights;
+		size_t m_unMorphWeightCount = 0; ///< Per pose
+		uint32_t m_unPoseCount = 1;
+		size_t m_unPoseMatrixCount = 0;
+		std::vector< XrMatrix4x4f > m_vecSkinningMatrices; ///< Matrices in pose order
+		std::vector< XrMatrix4x4f > m_vecSampledMatrices;  ///< Latest sample before storage
+		std::vector< float > m_vecMorphWeights;			   ///< Weights in pose order
 		uint32_t m_flgDirtySkinningFrames = 0; // Frames still holding an older pose
 		VkDescriptorPool m_vkSkinningPool = VK_NULL_HANDLE;
 		std::vector< VkDescriptorSet > m_vecSkinningSets; // One per frame in flight

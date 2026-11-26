@@ -58,7 +58,7 @@ namespace xrlib
 	enum class ERenderQueue : uint8_t
 	{
 		Background,	 // List order before scene geometry, pipelines usually skip depth writes
-		Opaque,		 // With opaque material sections
+		Opaque,		 // Opaque sections draw front to back
 		Transparent, // Sorted back to front with blended material sections
 		PostScene	 // List order after scene geometry, the default for custom pipelines
 	};
@@ -71,17 +71,20 @@ namespace xrlib
 		CRenderable *pRenderable;
 		uint32_t section;  // UINT32_MAX draws the whole renderable
 		uint32_t instance; // UINT32_MAX draws every instance
-		float depth;	   // View distance, only Transparent draws are sorted by it
+		float depth;	   // View distance (nearest first for opaque, furthest first for transparent)
 		ERenderQueue queue;
 	};
 
-	// Stable, so draws keep list order within Background, Opaque and PostScene
+	// Stable, so draws keep list order within Background and PostScene, and at the same depth
 	inline void SortQueuedDraws( std::vector< SQueuedDraw > &draws )
 	{
 		std::stable_sort( draws.begin(), draws.end(), []( const SQueuedDraw &a, const SQueuedDraw &b )
 		{
 			if ( a.queue != b.queue )
 				return a.queue < b.queue;
+
+			if ( a.queue == ERenderQueue::Opaque )
+				return a.depth < b.depth;
 
 			return a.queue == ERenderQueue::Transparent && a.depth > b.depth;
 		} );
@@ -200,6 +203,55 @@ namespace xrlib
 		VkResult CreateInstanceBuffer( std::unique_ptr< CDeviceBuffer > &outBuffer, const std::vector< XrMatrix4x4f > &matrices );
 	};
 
+	/// <remarks>Binds an extra PBR descriptor set in the Background queue (see SPipelines::pbrExtraDescriptorLayouts)</remarks>
+	class CDescriptorBinder : public CRenderable
+	{
+	  public:
+		CDescriptorBinder( CSession *pSession, CRenderInfo *pRenderInfo, uint16_t pipelineLayoutIdx, uint32_t unSetIndex, VkDescriptorSet vkDescriptorSet );
+
+		void Reset() override {}
+		VkResult InitBuffers( bool bReset = false ) override { return VK_SUCCESS; }
+		VkResult UpdateFrameBuffers( uint32_t unFrameIndex ) override { return VK_SUCCESS; }
+		void Draw( const VkCommandBuffer commandBuffer, const CRenderInfo &renderInfo ) override;
+
+		uint32_t setIndex = 0;
+		VkDescriptorSet descriptorSet = VK_NULL_HANDLE;
+
+	  protected:
+		void DeleteBuffers() override {}
+	};
+
+	/// <remarks>Binds the current frame's app descriptor set before scene draws (see SPipelines::pbrAppBindings)</remarks>
+	class CAppSetBinder : public CDescriptorBinder
+	{
+	  public:
+		CAppSetBinder( CSession *pSession, CRenderInfo *pRenderInfo, uint16_t pipelineLayoutIdx, uint32_t unSetIndex, uint32_t unLayoutId );
+
+		/// <summary>Allocates the per-frame descriptor sets. Call after creating the main PBR pipeline</summary>
+		VkResult Init();
+
+		/// <summary>Writes a buffer descriptor into each frame's set</summary>
+		/// <param name="unFrameStride">Byte offset between frames (0 shares the same range)</param>
+		void WriteBuffer( uint32_t unBinding, VkBuffer vkBuffer, VkDeviceSize unRange, VkDeviceSize unFrameStride = 0 );
+
+		/// <summary>Writes a combined image sampler into each frame's set</summary>
+		void WriteImage( uint32_t unBinding, VkImageView vkView, VkSampler vkSampler );
+
+		/// <summary>Fills unused buffer bindings with a zeroed buffer after the app writes its descriptors</summary>
+		/// <remarks>Unused image bindings stay empty and mustn't be read by shaders</remarks>
+		VkResult WritePlaceholders( VkDeviceSize unSize );
+
+		VkResult UpdateFrameBuffers( uint32_t unFrameIndex ) override;
+
+	  private:
+		VkDescriptorType BindingType( uint32_t unBinding ) const;
+
+		uint32_t m_unLayoutId = 0;
+		std::vector< VkDescriptorSet > m_vecFrameSets;
+		std::vector< uint32_t > m_vecWrittenBindings;
+		std::unique_ptr< CDeviceBuffer > m_pPlaceholder;
+	};
+
 	class CRenderInfo
 	{
 	  public:
@@ -236,9 +288,23 @@ namespace xrlib
 		std::unordered_map< uint32_t, std::array< uint32_t, 8 > > materialPipelines;
 		std::vector< CRenderable * > vecRenderables;
 
+		// Stencil reference each pipeline index draws with, used by pipelines with VK_DYNAMIC_STATE_STENCIL_REFERENCE
+		std::vector< uint32_t > vecStencilReferences;
+
+		// The index that owns each index's VkPipeline (an alias shares another's pipeline)
+		std::vector< uint32_t > vecPipelineSources;
+
 		uint16_t AddNewLayout( VkPipelineLayout layout = VK_NULL_HANDLE );
 		uint16_t AddNewPipeline( VkPipeline pipeline = VK_NULL_HANDLE );
 		uint32_t AddNewRenderable( CRenderable *renderable );
+
+		/// <summary>Shares the source pipeline and its material variants under a new index with its own stencil reference</summary>
+		uint32_t AddPipelineAlias( uint32_t unSource, uint32_t unStencilReference );
+
+		/// <summary>Refreshes aliases after their source pipelines are installed</summary>
+		void SyncPipelineAliases();
+
+		uint32_t GetStencilReference( uint32_t unPipeline ) const { return unPipeline < vecStencilReferences.size() ? vecStencilReferences[ unPipeline ] : 1; }
 
 		// For stencil ops
 		VkPipelineLayout stencilLayout = VK_NULL_HANDLE;
@@ -285,6 +351,7 @@ namespace xrlib
 			std::array< XrMatrix4x4f, 2 > eyeVPs;
 			std::array< XrMatrix4x4f, 2 > eyeProjectionMatrices;
 			std::array< XrMatrix4x4f, 2 > eyeViewMatrices;
+			XrMatrix4x4f sceneTransform; ///< Scene-to-app-space transform (identity by default)
 
 			std::vector< XrOffset2Di > imageRectOffsets = { { 0, 0 }, { 0, 0 } };
 			std::vector< VkClearValue > clearValues;
@@ -304,6 +371,7 @@ namespace xrlib
 				, maxDepth( max )
 			{
 				XrPosef_CreateIdentity( &hmdPose );
+				XrMatrix4x4f_CreateIdentity( &sceneTransform );
 
 				clearValues.assign( 4, {} );
 				clearValues[ 0 ].color = { 0.0f, 0.0f, 0.0f, 1.0f }; // Color MSAA

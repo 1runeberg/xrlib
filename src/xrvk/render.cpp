@@ -25,6 +25,9 @@
 
 #include <xrvk/render.hpp>
 
+#include <algorithm>
+#include <cmath>
+
 namespace xrlib
 {
 	SShader::~SShader() 
@@ -196,6 +199,10 @@ namespace xrlib
 
 	CStereoRender::~CStereoRender()
 	{
+
+		// Stop workers before releasing the render pass and device
+		m_pPipelineWorkers.reset();
+
 		auto device = GetLogicalDevice();
 		if ( device != VK_NULL_HANDLE )
 		{
@@ -210,6 +217,8 @@ namespace xrlib
 					vkDestroyImageView( device, view, nullptr );
 				if ( target.vkMSAAColorView )
 					vkDestroyImageView( device, target.vkMSAAColorView, nullptr );
+				if ( target.vkDensityMapView )
+					vkDestroyImageView( device, target.vkDensityMapView, nullptr );
 				if ( target.vkMSAADepthView )
 					vkDestroyImageView( device, target.vkMSAADepthView, nullptr );
 				if ( target.vkMSAAColorTexture )
@@ -245,10 +254,38 @@ namespace xrlib
 		if ( m_pSession->GetXrSession() == XR_NULL_HANDLE )
 			return XR_ERROR_CALL_ORDER_INVALID;
 
+		// Runtime colour images require fragment density maps with non-subsampled attachments
+		if ( m_bFoveationRequested )
+		{
+			CInstance *pInstance = GetAppInstance();
+			CVulkan *pVulkan = m_pSession->GetVulkan();
+
+			m_bFoveated = pInstance->IsExtensionEnabled( XR_FB_FOVEATION_EXTENSION_NAME ) && pInstance->IsExtensionEnabled( XR_FB_FOVEATION_VULKAN_EXTENSION_NAME ) && pInstance->IsExtensionEnabled( XR_FB_SWAPCHAIN_UPDATE_STATE_EXTENSION_NAME ) &&
+						  pVulkan->bFragmentDensityMap && pVulkan->bFragmentDensityMapNonSubsampled;
+
+			if ( !m_bFoveated )
+				LogWarning( XRLIB_NAME, "Foveation was requested but isn't supported, rendering at full resolution" );
+		}
+
+		m_fnRecommendedResolution = nullptr;
+
+		if ( bDynamicResolution && GetAppInstance()->IsExtensionEnabled( XR_META_RECOMMENDED_LAYER_RESOLUTION_EXTENSION_NAME ) )
+		{
+			PFN_xrVoidFunction fn = nullptr;
+
+			if ( XR_SUCCEEDED( xrGetInstanceProcAddr( GetAppInstance()->GetXrInstance(), "xrGetRecommendedLayerResolutionMETA", &fn ) ) )
+				m_fnRecommendedResolution = reinterpret_cast< PFN_xrGetRecommendedLayerResolutionMETA >( fn );
+		}
+
+		if ( bDynamicResolution && !m_fnRecommendedResolution )
+			LogWarning( XRLIB_NAME, "Dynamic resolution was asked for but the runtime doesn't recommend layer resolutions, rendering at the swapchain's size" );
+
 		// Create swapchains
 		XR_RETURN_ON_ERROR( CreateSwapchains( unTextureFaceCount, unTextureMipCount ) );
 		XR_RETURN_ON_ERROR( CreateSwapchainImages( m_vecSwapchainColorImages, m_xrColorSwapchain ) );
-		XR_RETURN_ON_ERROR( CreateSwapchainImages( m_vecSwapchainDepthImages, m_xrDepthSwapchain ) );
+
+		if ( m_xrDepthSwapchain )
+			XR_RETURN_ON_ERROR( CreateSwapchainImages( m_vecSwapchainDepthImages, m_xrDepthSwapchain ) );
 
 		// Create command pools
 		VkCommandPoolCreateInfo commandPoolCI { VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO };
@@ -311,20 +348,59 @@ namespace xrlib
 			return XR_ERROR_VALIDATION_FAILURE;
 		}
 
+		VkImageFormatProperties colorProperties {}, depthProperties {};
+		auto samplesFor = [ & ]( VkFormat format, VkImageUsageFlags usage, VkImageFormatProperties &properties )
+		{ return vkGetPhysicalDeviceImageFormatProperties( GetPhysicalDevice(), format, VK_IMAGE_TYPE_2D, VK_IMAGE_TILING_OPTIMAL, VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT | usage, 0, &properties ); };
+
+		if ( samplesFor( m_vkColorFormat, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, colorProperties ) != VK_SUCCESS || samplesFor( m_vkDepthFormat, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT, depthProperties ) != VK_SUCCESS )
+			return XR_ERROR_SWAPCHAIN_FORMAT_UNSUPPORTED;
+
+		auto supported = vkPhysicalDeviceProps.limits.framebufferColorSampleCounts & vkPhysicalDeviceProps.limits.framebufferDepthSampleCounts & colorProperties.sampleCounts & depthProperties.sampleCounts;
+		if ( m_pSession->GetVulkan()->IsStencilFormat( m_vkDepthFormat ) )
+			supported &= vkPhysicalDeviceProps.limits.framebufferStencilSampleCounts;
+
+		// The multiview pass resolves multisampled attachments into single-sample swapchain images
+		if ( vkSampleCount == VK_SAMPLE_COUNT_1_BIT || !( supported & ~VK_SAMPLE_COUNT_1_BIT ) )
+			return XR_ERROR_FEATURE_UNSUPPORTED;
+
+		if ( !( supported & vkSampleCount ) )
+		{
+			const auto requested = vkSampleCount;
+			for ( auto count : { VK_SAMPLE_COUNT_2_BIT, VK_SAMPLE_COUNT_4_BIT, VK_SAMPLE_COUNT_8_BIT, VK_SAMPLE_COUNT_16_BIT, VK_SAMPLE_COUNT_32_BIT, VK_SAMPLE_COUNT_64_BIT } )
+				if ( supported & count )
+				{
+					vkSampleCount = count;
+					break;
+				}
+
+			LogWarning( XRLIB_NAME, "Requested %u MSAA samples, using %u", static_cast< unsigned >( requested ), static_cast< unsigned >( vkSampleCount ) );
+		}
+
 		// Create color swapchain
 		XrSwapchainCreateInfo xrSwapchainCreateInfo { XR_TYPE_SWAPCHAIN_CREATE_INFO };
 		xrSwapchainCreateInfo.format = m_vkColorFormat;
 		xrSwapchainCreateInfo.usageFlags = XR_SWAPCHAIN_USAGE_SAMPLED_BIT | XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT;
 		xrSwapchainCreateInfo.arraySize = k_EyeCount;
-		xrSwapchainCreateInfo.width = m_unTextureWidth = m_vecEyeConfigs[ 0 ].recommendedImageRectWidth;
-		xrSwapchainCreateInfo.height = m_unTextureHeight = m_vecEyeConfigs[ 0 ].recommendedImageRectHeight;
+		const auto ScaledExtent = [ this ]( uint32_t unRecommended, uint32_t unMax ) { return std::clamp( (uint32_t) std::lround( unRecommended * fResolutionScale ), 1u, unMax ); };
+
+		xrSwapchainCreateInfo.width = m_unTextureWidth = ScaledExtent( m_vecEyeConfigs[ 0 ].recommendedImageRectWidth, m_vecEyeConfigs[ 0 ].maxImageRectWidth );
+		xrSwapchainCreateInfo.height = m_unTextureHeight = ScaledExtent( m_vecEyeConfigs[ 0 ].recommendedImageRectHeight, m_vecEyeConfigs[ 0 ].maxImageRectHeight );
 		xrSwapchainCreateInfo.mipCount = unMipCount;
 		xrSwapchainCreateInfo.faceCount = unFaceCount;
-		xrSwapchainCreateInfo.sampleCount = m_vecEyeConfigs[ 0 ].recommendedSwapchainSampleCount;
+		xrSwapchainCreateInfo.sampleCount = 1;
+
+		XrSwapchainCreateInfoFoveationFB xrFoveationCI { XR_TYPE_SWAPCHAIN_CREATE_INFO_FOVEATION_FB };
+		xrFoveationCI.flags = XR_SWAPCHAIN_CREATE_FOVEATION_FRAGMENT_DENSITY_MAP_BIT_FB;
+
+		if ( m_bFoveated )
+			xrSwapchainCreateInfo.next = &xrFoveationCI;
 
 		XR_RETURN_ON_ERROR( xrCreateSwapchain( m_pSession->GetXrSession(), &xrSwapchainCreateInfo, &m_xrColorSwapchain ) );
 
-		// Create depth swapchain
+		if ( !bSubmitDepth )
+			return XR_SUCCESS;
+
+		xrSwapchainCreateInfo.next = nullptr;
 		xrSwapchainCreateInfo.format = m_vkDepthFormat;
 		xrSwapchainCreateInfo.usageFlags = XR_SWAPCHAIN_USAGE_SAMPLED_BIT | XR_SWAPCHAIN_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
 
@@ -347,11 +423,37 @@ namespace xrlib
 		outSwapchainImages.clear();
 		outSwapchainImages.resize( unNumOfSwapchainImages, { XR_TYPE_SWAPCHAIN_IMAGE_VULKAN2_KHR } );
 
+		if ( m_bFoveated && xrSwapchain == m_xrColorSwapchain )
+		{
+			m_vecSwapchainDensityMaps.clear();
+			m_vecSwapchainDensityMaps.resize( unNumOfSwapchainImages, { XR_TYPE_SWAPCHAIN_IMAGE_FOVEATION_VULKAN_FB } );
+
+			for ( uint32_t i = 0; i < unNumOfSwapchainImages; i++ )
+				outSwapchainImages[ i ].next = &m_vecSwapchainDensityMaps[ i ];
+		}
+
 		XR_RETURN_ON_ERROR ( xrEnumerateSwapchainImages(
 			xrSwapchain,
 			unNumOfSwapchainImages,
 			&unNumOfSwapchainImages, 
 			reinterpret_cast< XrSwapchainImageBaseHeader * >( outSwapchainImages.data() ) ) );
+
+		// Fall back to unfoveated rendering if any image lacks a density map
+		if ( m_bFoveated && xrSwapchain == m_xrColorSwapchain )
+		{
+			for ( uint32_t i = 0; i < unNumOfSwapchainImages; i++ )
+			{
+				const auto &densityMap = m_vecSwapchainDensityMaps[ i ];
+				outSwapchainImages[ i ].next = nullptr;
+				LogInfo( XRLIB_NAME, "Swapchain image %i density map %p (%ix%i)", i, (void *) densityMap.image, densityMap.width, densityMap.height );
+
+				if ( densityMap.image == VK_NULL_HANDLE )
+					m_bFoveated = false;
+			}
+
+			if ( !m_bFoveated )
+				LogWarning( XRLIB_NAME, "The runtime didn't return fragment density maps for the swapchain, rendering at full resolution" );
+		}
 
 		// Log swapchain creation 
 		if ( CheckLogLevelVerbose( GetMinLogLevel() ) )
@@ -393,7 +495,7 @@ namespace xrlib
 		VkAllocationCallbacks *pCallbacks ) 
 	{ 
 		// Call order validation
-		if ( m_vecSwapchainColorImages.empty() || m_vecSwapchainDepthImages.empty() )
+		if ( m_vecSwapchainColorImages.empty() || ( bSubmitDepth && m_vecSwapchainDepthImages.empty() ) )
 			return XR_ERROR_CALL_ORDER_INVALID;
 
 		if ( GetLogicalDevice() == VK_NULL_HANDLE )
@@ -420,7 +522,7 @@ namespace xrlib
 			msaaImageCI.extent.depth = 1;
 			msaaImageCI.mipLevels = 1;
 			msaaImageCI.arrayLayers = k_EyeCount;		 
-			msaaImageCI.samples = VK_SAMPLE_COUNT_2_BIT; 
+			msaaImageCI.samples = vkSampleCount;
 			msaaImageCI.tiling = VK_IMAGE_TILING_OPTIMAL;
 			msaaImageCI.usage = VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
 			msaaImageCI.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
@@ -462,6 +564,19 @@ namespace xrlib
 
 			VK_CHECK_RESULT( vkCreateImageView( GetLogicalDevice(), &msaaViewCI, nullptr, &m_vecMultiviewRenderTargets.back().vkMSAAColorView ) );
 
+			if ( m_bFoveated )
+			{
+				VkImageViewCreateInfo densityMapViewCI { VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO };
+				densityMapViewCI.image = m_vecSwapchainDensityMaps[ i ].image;
+				densityMapViewCI.viewType = VK_IMAGE_VIEW_TYPE_2D_ARRAY;
+				densityMapViewCI.format = VK_FORMAT_R8G8_UNORM;
+				densityMapViewCI.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+				densityMapViewCI.subresourceRange.levelCount = 1;
+				densityMapViewCI.subresourceRange.layerCount = k_EyeCount;
+
+				VK_CHECK_RESULT( vkCreateImageView( GetLogicalDevice(), &densityMapViewCI, nullptr, &m_vecMultiviewRenderTargets.back().vkDensityMapView ) );
+			}
+
 			// Color image view (image from openxr runtime, will be used as the msaa resolve image)
 			VkImageViewCreateInfo imageViewCI { VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO };
 			imageViewCI.pNext = pColorNext;
@@ -496,7 +611,7 @@ namespace xrlib
 			msaaDepthCI.extent.depth = 1;
 			msaaDepthCI.mipLevels = 1;
 			msaaDepthCI.arrayLayers = k_EyeCount;
-			msaaDepthCI.samples = VK_SAMPLE_COUNT_2_BIT;
+			msaaDepthCI.samples = vkSampleCount;
 			msaaDepthCI.tiling = VK_IMAGE_TILING_OPTIMAL;
 			msaaDepthCI.usage = VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT | VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
 			msaaDepthCI.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
@@ -549,8 +664,11 @@ namespace xrlib
 					return XR_ERROR_RUNTIME_FAILURE;
 				m_vecMultiviewRenderTargets.back().depthViews.push_back( view );
 			}
-			m_vecMultiviewRenderTargets.back().vkDepthTexture = m_vecSwapchainDepthImages.front().image;
-			m_vecMultiviewRenderTargets.back().vkDepthImageView = m_vecMultiviewRenderTargets.back().depthViews.front();
+			if ( !m_vecSwapchainDepthImages.empty() )
+			{
+				m_vecMultiviewRenderTargets.back().vkDepthTexture = m_vecSwapchainDepthImages.front().image;
+				m_vecMultiviewRenderTargets.back().vkDepthImageView = m_vecMultiviewRenderTargets.back().depthViews.front();
+			}
 		}
 
 		return XR_SUCCESS;
@@ -611,25 +729,45 @@ namespace xrlib
 		// Color attachment (MSAA - shader output)
 		VkAttachmentDescription2 colorAttachment = GenerateColorAttachmentDescription();
 		colorAttachment.storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
-		colorAttachment.samples = VK_SAMPLE_COUNT_2_BIT;
+		colorAttachment.samples = vkSampleCount;
 		vecAttachmentDescriptions.push_back( colorAttachment );
 
-		// Resolve color attachment (runtime image - resolve target)
+		// The resolve overwrites the runtime colour image
 		VkAttachmentDescription2 resolveColorAttachment = GenerateColorAttachmentDescription();
 		resolveColorAttachment.samples = VK_SAMPLE_COUNT_1_BIT;
+		resolveColorAttachment.loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
 		vecAttachmentDescriptions.push_back( resolveColorAttachment );
 
 		// Depth/stencil attachment (MSAA - shader output)
 		VkAttachmentDescription2 depthStencilAttachment = GenerateDepthAttachmentDescription();
 		depthStencilAttachment.storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
-		depthStencilAttachment.samples = VK_SAMPLE_COUNT_2_BIT;
+		depthStencilAttachment.samples = vkSampleCount;
 		vecAttachmentDescriptions.push_back( depthStencilAttachment );
 
-		// Resolve depth attachment (runtime image - resolve target)
-		VkAttachmentDescription2 resolveDepthStencilAttachment = GenerateDepthAttachmentDescription();
-		resolveDepthStencilAttachment.samples = VK_SAMPLE_COUNT_1_BIT;
-		resolveDepthStencilAttachment.storeOp = VK_ATTACHMENT_STORE_OP_STORE; // OpenXR consumes resolved depth.
-		vecAttachmentDescriptions.push_back( resolveDepthStencilAttachment );
+		// Resolve depth only when submitting it to the runtime
+		if ( bSubmitDepth )
+		{
+			VkAttachmentDescription2 resolveDepthStencilAttachment = GenerateDepthAttachmentDescription();
+			resolveDepthStencilAttachment.samples = VK_SAMPLE_COUNT_1_BIT;
+			resolveDepthStencilAttachment.loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+			resolveDepthStencilAttachment.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+			resolveDepthStencilAttachment.storeOp = VK_ATTACHMENT_STORE_OP_STORE; // OpenXR consumes the resolved depth
+			vecAttachmentDescriptions.push_back( resolveDepthStencilAttachment );
+		}
+
+		if ( m_bFoveated )
+		{
+			VkAttachmentDescription2 densityMapAttachment { VK_STRUCTURE_TYPE_ATTACHMENT_DESCRIPTION_2 };
+			densityMapAttachment.format = VK_FORMAT_R8G8_UNORM;
+			densityMapAttachment.samples = VK_SAMPLE_COUNT_1_BIT;
+			densityMapAttachment.loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+			densityMapAttachment.storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+			densityMapAttachment.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+			densityMapAttachment.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+			densityMapAttachment.initialLayout = VK_IMAGE_LAYOUT_FRAGMENT_DENSITY_MAP_OPTIMAL_EXT;
+			densityMapAttachment.finalLayout = VK_IMAGE_LAYOUT_FRAGMENT_DENSITY_MAP_OPTIMAL_EXT;
+			vecAttachmentDescriptions.push_back( densityMapAttachment );
+		}
 
 		// Define Subpass Descriptions
 		std::vector< VkSubpassDescription2 > vecSubpassDescriptions;
@@ -676,7 +814,7 @@ namespace xrlib
 		depthStencilResolve.pDepthStencilResolveAttachment = &resolveDepthStencilReference; // Reference to the resolve attachment
 
 		VkSubpassDescription2 mainSubpass = { VK_STRUCTURE_TYPE_SUBPASS_DESCRIPTION_2 };
-		mainSubpass.pNext = &depthStencilResolve;
+		mainSubpass.pNext = bSubmitDepth ? &depthStencilResolve : nullptr;
 		mainSubpass.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
 		mainSubpass.colorAttachmentCount = 1;
 		mainSubpass.pColorAttachments = &colorReference;			  // Reference to color attachment
@@ -755,7 +893,10 @@ namespace xrlib
 		}
 
 		// Create the Render Pass
-		VkRenderPassCreateInfo2 renderPassCI = GenerateRenderPassCI( vecAttachmentDescriptions, vecSubpassDescriptions, vecSubpassDependencies );
+		VkRenderPassFragmentDensityMapCreateInfoEXT densityMapCI { VK_STRUCTURE_TYPE_RENDER_PASS_FRAGMENT_DENSITY_MAP_CREATE_INFO_EXT };
+		densityMapCI.fragmentDensityMapAttachment = { (uint32_t) vecAttachmentDescriptions.size() - 1, VK_IMAGE_LAYOUT_FRAGMENT_DENSITY_MAP_OPTIMAL_EXT };
+
+		VkRenderPassCreateInfo2 renderPassCI = GenerateRenderPassCI( vecAttachmentDescriptions, vecSubpassDescriptions, vecSubpassDependencies, 0, m_bFoveated ? &densityMapCI : nullptr );
 
 		// (A) Add Multiview to Render Pass (legacy, for vulkan 1.1, values are now in subpassdescription and renderpass ci)
 		//VkRenderPassMultiviewCreateInfo multiviewCI = GenerateMultiviewCI();
@@ -799,10 +940,26 @@ namespace xrlib
 			std::array< VkImageView, 4 > arrImageViews { VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE };
 			renderTarget.SetImageViewArray( arrImageViews );
 
-			for ( auto depthView : renderTarget.depthViews )
+			std::vector< VkImageView > depthViews( renderTarget.depthViews.begin(), renderTarget.depthViews.end() );
+
+			if ( depthViews.empty() )
+				depthViews.push_back( VK_NULL_HANDLE );
+
+			for ( auto depthView : depthViews )
 			{
 				arrImageViews[ 3 ] = depthView;
 				VkFramebufferCreateInfo frameBufferCI = GenerateMultiviewFrameBufferCI( arrImageViews, vkRenderPass );
+
+				std::vector< VkImageView > vecImageViews( arrImageViews.begin(), arrImageViews.end() );
+
+				if ( depthView == VK_NULL_HANDLE )
+					vecImageViews.pop_back();
+
+				if ( m_bFoveated )
+					vecImageViews.push_back( renderTarget.vkDensityMapView );
+
+				frameBufferCI.attachmentCount = (uint32_t) vecImageViews.size();
+				frameBufferCI.pAttachments = vecImageViews.data();
 				VkFramebuffer framebuffer = VK_NULL_HANDLE;
 				if ( vkCreateFramebuffer( GetLogicalDevice(), &frameBufferCI, nullptr, &framebuffer ) != VK_SUCCESS )
 					return XR_ERROR_RUNTIME_FAILURE;
@@ -818,7 +975,7 @@ namespace xrlib
 	{ 
 		VkAttachmentDescription2 outDesc { VK_STRUCTURE_TYPE_ATTACHMENT_DESCRIPTION_2 };
 		outDesc.format = m_vkColorFormat;
-		outDesc.samples = VK_SAMPLE_COUNT_2_BIT;
+		outDesc.samples = vkSampleCount;
 		outDesc.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
 		outDesc.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
 		outDesc.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
@@ -833,7 +990,7 @@ namespace xrlib
 	{
 		VkAttachmentDescription2 outDesc { VK_STRUCTURE_TYPE_ATTACHMENT_DESCRIPTION_2 };
 		outDesc.format = m_vkDepthFormat;
-		outDesc.samples = VK_SAMPLE_COUNT_2_BIT;
+		outDesc.samples = vkSampleCount;
 		outDesc.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
 
 		if ( m_bUseVisMask )
@@ -845,10 +1002,11 @@ namespace xrlib
 		}
 		else
 		{
-			// No stencil operations needed in this case
+
+			// Discard depth after the pass. Clear stencil for app masks
 			outDesc.storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
-			outDesc.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
-			outDesc.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE; 
+			outDesc.stencilLoadOp = m_pSession->GetVulkan()->IsStencilFormat( m_vkDepthFormat ) ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+			outDesc.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
 		}
 
 		outDesc.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
@@ -1086,8 +1244,8 @@ namespace xrlib
 		VkPipelineMultisampleStateCreateInfo multisampleCI { VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO };
 		multisampleCI.pNext = pNext;
 		multisampleCI.flags = createFlags;
-		multisampleCI.rasterizationSamples = rasterizationSamples;
-		multisampleCI.sampleShadingEnable = sampleShadingEnable && m_pSession->GetVulkan()->vkPhysicalDeviceFeatures.sampleRateShading;
+		multisampleCI.rasterizationSamples = rasterizationSamples == VK_SAMPLE_COUNT_FLAG_BITS_MAX_ENUM ? vkSampleCount : rasterizationSamples;
+		multisampleCI.sampleShadingEnable = sampleShadingEnable && bSampleShading && m_pSession->GetVulkan()->vkPhysicalDeviceFeatures.sampleRateShading;
 		multisampleCI.minSampleShading = minSampleShading;
 		multisampleCI.pSampleMask = pSampleMask;
 		multisampleCI.alphaToCoverageEnable = alphaToCoverageEnable;
@@ -1197,7 +1355,23 @@ namespace xrlib
 		pipelineCI.pMultisampleState = pMultisampleCI;
 		pipelineCI.pDepthStencilState = pDepthStencilCI;
 		pipelineCI.pColorBlendState = pColorBlendCI;
-		pipelineCI.pDynamicState = pDynamicStateCI;
+
+		// Dynamic viewport and scissor allow per-frame size changes without rebuilding pipelines
+		std::vector< VkDynamicState > vecDynamicStates;
+
+		if ( pDynamicStateCI && pDynamicStateCI->pDynamicStates )
+			vecDynamicStates.assign( pDynamicStateCI->pDynamicStates, pDynamicStateCI->pDynamicStates + pDynamicStateCI->dynamicStateCount );
+
+		for ( const VkDynamicState dynamicState : { VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR } )
+			if ( std::find( vecDynamicStates.begin(), vecDynamicStates.end(), dynamicState ) == vecDynamicStates.end() )
+				vecDynamicStates.push_back( dynamicState );
+
+		VkPipelineDynamicStateCreateInfo dynamicStateCI { VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO };
+		dynamicStateCI.pNext = pDynamicStateCI ? pDynamicStateCI->pNext : nullptr;
+		dynamicStateCI.flags = pDynamicStateCI ? pDynamicStateCI->flags : 0;
+		dynamicStateCI.dynamicStateCount = (uint32_t) vecDynamicStates.size();
+		dynamicStateCI.pDynamicStates = vecDynamicStates.data();
+		pipelineCI.pDynamicState = &dynamicStateCI;
 
 		return vkCreateGraphicsPipelines( GetLogicalDevice(), pipelineCache, 1, &pipelineCI, pCallbacks, &outPipeline );
 	}
@@ -1423,6 +1597,36 @@ namespace xrlib
 		return result;
 	}
 
+	static void RecordStencilReference( CRenderInfo *pRenderInfo, uint32_t unPipeline, const SPipelineStateInfo &state )
+	{
+		const auto &dynamic = state.dynamicState;
+
+		for ( uint32_t i = 0; dynamic.pDynamicStates && i < dynamic.dynamicStateCount; ++i )
+		{
+			if ( dynamic.pDynamicStates[ i ] == VK_DYNAMIC_STATE_STENCIL_REFERENCE )
+			{
+				pRenderInfo->vecStencilReferences[ unPipeline ] = state.depthStencil.front.reference;
+				return;
+			}
+		}
+	}
+
+	// Rebind the copied Vulkan structs to their own backing arrays
+	static void RebindPipelineState( SPipelineStateInfo &copy, const SPipelineStateInfo &source )
+	{
+		if ( source.viewport.pViewports == source.viewports.data() )
+			copy.viewport.pViewports = copy.viewports.data();
+
+		if ( source.viewport.pScissors == source.scissors.data() )
+			copy.viewport.pScissors = copy.scissors.data();
+
+		if ( source.colorBlend.pAttachments == source.colorBlendAttachments.data() )
+			copy.colorBlend.pAttachments = copy.colorBlendAttachments.data();
+
+		if ( source.dynamicState.pDynamicStates == source.dynamicStates.data() )
+			copy.dynamicState.pDynamicStates = copy.dynamicStates.data();
+	}
+
 	VkResult CStereoRender::CreateGraphicsPipeline_PBR( 		
 	#ifdef XR_USE_PLATFORM_ANDROID
 		AAssetManager *assetManager,
@@ -1442,13 +1646,13 @@ namespace xrlib
 		if ( bEnableSkinning && !bCreateAsMainPBRPipeline )
 			return VK_ERROR_INITIALIZATION_FAILED;
 
-		SShaderSet *pShaderSet = new SShaderSet( sVertexShaderFilename, sFragmentShaderFilename );
-		SetupPBRVertexAttributes( *pShaderSet );
+		auto shaders = std::make_shared< SShaderSet >( sVertexShaderFilename, sFragmentShaderFilename );
+		SetupPBRVertexAttributes( *shaders );
 
 		#ifdef XR_USE_PLATFORM_ANDROID
-			pShaderSet->Init( assetManager, GetLogicalDevice() );
+		shaders->Init( assetManager, GetLogicalDevice() );
 		#else
-			pShaderSet->Init( GetLogicalDevice() );
+		shaders->Init( GetLogicalDevice() );
 		#endif
 
 		if ( bCreateAsMainPBRPipeline )
@@ -1476,6 +1680,18 @@ namespace xrlib
 			layouts.push_back( pRenderInfo->pDescriptors->GetDescriptorSetLayout( outPipelines.skinningDescriptorLayout ) );
 		}
 
+		if ( outPipelines.pbrAppDescriptorLayout == UINT32_MAX && !outPipelines.pbrAppBindings.empty() )
+			VK_CHECK_RETURN( pRenderInfo->pDescriptors->CreateDescriptorSetLayout( outPipelines.pbrAppDescriptorLayout, outPipelines.pbrAppBindings ) );
+
+		if ( outPipelines.pbrAppDescriptorLayout != UINT32_MAX )
+		{
+			outPipelines.pbrAppSet = static_cast< uint32_t >( layouts.size() );
+			layouts.push_back( pRenderInfo->pDescriptors->GetDescriptorSetLayout( outPipelines.pbrAppDescriptorLayout ) );
+		}
+
+		for ( const auto unLayout : outPipelines.pbrExtraDescriptorLayouts )
+			layouts.push_back( pRenderInfo->pDescriptors->GetDescriptorSetLayout( unLayout ) );
+
 		SPipelineCreationParams params { 
 			.renderPass = vkRenderPass, 
 			.useVisMask = m_bUseVisMask, 
@@ -1483,10 +1699,24 @@ namespace xrlib
 			.subpassIndex = static_cast< uint32_t >( m_bUseVisMask ? 2 : 0 ) 
 		};
 
-		std::unique_ptr< SShaderSet > shaders( pShaderSet );
 		auto &layout = pRenderInfo->vecPipelineLayouts[ outPipelines.pbrLayout ];
 		if ( layout == VK_NULL_HANDLE )
 		{
+
+			// Reject layouts exceeding the device's bound descriptor set limit before pipeline creation
+			VkPhysicalDeviceProperties properties;
+			vkGetPhysicalDeviceProperties( GetPhysicalDevice(), &properties );
+			uint32_t unMaxSets = properties.limits.maxBoundDescriptorSets;
+
+			if ( outPipelines.pbrMaxDescriptorSets > 0 )
+				unMaxSets = std::min( unMaxSets, outPipelines.pbrMaxDescriptorSets );
+
+			if ( layouts.size() > unMaxSets )
+			{
+				LogError( XRLIB_NAME, "The PBR pipeline layout needs %u descriptor sets, past the limit of %u", static_cast< uint32_t >( layouts.size() ), unMaxSets );
+				return VK_ERROR_TOO_MANY_OBJECTS;
+			}
+
 			std::vector< VkPushConstantRange > ranges { GetEyeMatricesPushConstant() };
 			auto layoutCI = GeneratePipelineLayoutCI( ranges, layouts );
 			VK_CHECK_RETURN( vkCreatePipelineLayout( GetLogicalDevice(), &layoutCI, nullptr, &layout ) );
@@ -1513,6 +1743,36 @@ namespace xrlib
 				blend.alphaBlendOp = VK_BLEND_OP_ADD;
 			}
 
+			if ( m_pPipelineWorkers )
+			{
+
+				// Keep shared shaders alive through the last variant build
+				auto pState = std::make_shared< SPipelineStateInfo >( state );
+				RebindPipelineState( *pState, state );
+				m_pPipelineWorkers->Queue(
+					variants[ i ],
+					[ this, shaders, pState, vkLayout = layout, vkRenderPass, unSubpass = params.subpassIndex ]( VkPipeline &outPipeline ) mutable
+					{
+						return CreateGraphicsPipeline(
+							vkLayout,
+							outPipeline,
+							vkRenderPass,
+							shaders->stages,
+							&pState->vertexInput,
+							&pState->assembly,
+							nullptr,
+							&pState->viewport,
+							&pState->rasterization,
+							&pState->multisample,
+							&pState->depthStencil,
+							&pState->colorBlend,
+							&pState->dynamicState,
+							VK_NULL_HANDLE,
+							unSubpass );
+					} );
+				continue;
+			}
+
 			VK_CHECK_RETURN( CreateGraphicsPipeline(
 				layout,
 				pRenderInfo->vecGraphicsPipelines[ variants[ i ] ],
@@ -1534,6 +1794,61 @@ namespace xrlib
 		return VK_SUCCESS;
 	}
 
+	void CStereoRender::StartPipelineWorkers( uint32_t unThreads )
+	{
+		if ( !unThreads || m_pPipelineWorkers )
+			return;
+
+		try
+		{
+			m_pPipelineWorkers = std::make_unique< CPipelineWorkers >( GetLogicalDevice(), unThreads );
+		}
+		catch ( const std::exception &error )
+		{
+			LogWarning( XRLIB_NAME, "Building pipelines synchronously: %s", error.what() );
+		}
+	}
+
+	void CStereoRender::StopPipelineWorkers() { m_pPipelineWorkers.reset(); }
+
+	VkResult CStereoRender::CollectPipelines( CRenderInfo *pRenderInfo )
+	{
+		assert( pRenderInfo );
+
+		if ( !m_pPipelineWorkers )
+			return VK_SUCCESS;
+
+		VkResult result = VK_SUCCESS;
+
+		bool bInstalled = false;
+
+		for ( const auto &built : m_pPipelineWorkers->Collect() )
+		{
+			pRenderInfo->vecGraphicsPipelines[ built.unPipelineIndex ] = built.vkPipeline;
+			bInstalled = true;
+
+			if ( built.result != VK_SUCCESS && result == VK_SUCCESS )
+				result = built.result;
+		}
+
+		if ( bInstalled )
+			pRenderInfo->SyncPipelineAliases();
+
+		return result;
+	}
+
+	VkResult CStereoRender::WaitForPipelines( CRenderInfo *pRenderInfo )
+	{
+		if ( m_pPipelineWorkers )
+			m_pPipelineWorkers->Wait();
+
+		return CollectPipelines( pRenderInfo );
+	}
+
+	uint32_t CStereoRender::GetQueuedPipelineCount() { return m_pPipelineWorkers ? m_pPipelineWorkers->GetQueuedCount() : 0; }
+	uint32_t CStereoRender::GetInstalledPipelineCount() { return m_pPipelineWorkers ? m_pPipelineWorkers->GetCollectedCount() : 0; }
+	double CStereoRender::GetPipelineBuildMs() { return m_pPipelineWorkers ? m_pPipelineWorkers->GetBuildMs() : 0; }
+
 	VkResult CStereoRender::CreateGraphicsPipeline_CustomPBR(
 		#ifdef XR_USE_PLATFORM_ANDROID
 			AAssetManager *assetManager,
@@ -1550,16 +1865,62 @@ namespace xrlib
 	{
 		assert( pRenderInfo && !sVertexShaderFilename.empty() && !sFragmentShaderFilename.empty() );
 
-		SShaderSet *pShaderSet = new SShaderSet( sVertexShaderFilename, sFragmentShaderFilename );
-		SetupPBRVertexAttributes( *pShaderSet );
+		// Caller-owned arrays and extension chains must be consumed before returning
+		const auto &state = pipelineState;
+		const bool borrowed = state.viewport.pNext || state.colorBlend.pNext || state.rasterization.pNext || state.dynamicState.pNext || state.assembly.pNext || state.multisample.pNext || state.depthStencil.pNext || state.multisample.pSampleMask ||
+							  ( state.viewport.pViewports && state.viewport.pViewports != state.viewports.data() ) || ( state.viewport.pScissors && state.viewport.pScissors != state.scissors.data() ) ||
+							  ( state.colorBlend.pAttachments && state.colorBlend.pAttachments != state.colorBlendAttachments.data() ) || ( state.dynamicState.pDynamicStates && state.dynamicState.pDynamicStates != state.dynamicStates.data() );
+
+		if ( m_pPipelineWorkers && !bCreateAsMainPBRPipeline && !borrowed )
+		{
+			outPipelineIndex = pRenderInfo->AddNewPipeline();
+			RecordStencilReference( pRenderInfo, outPipelineIndex, pipelineState );
+			auto pState = std::make_shared< SPipelineStateInfo >( pipelineState );
+			RebindPipelineState( *pState, pipelineState );
+			m_pPipelineWorkers->Queue(
+				outPipelineIndex,
+				[ =, this, vkLayout = pRenderInfo->vecPipelineLayouts[ outPipelines.pbrLayout ], unSubpass = static_cast< uint32_t >( m_bUseVisMask ? 2 : 0 ) ]( VkPipeline &outPipeline ) mutable
+				{
+					SShaderSet shaders( sVertexShaderFilename, sFragmentShaderFilename );
+					SetupPBRVertexAttributes( shaders );
+
+#ifdef XR_USE_PLATFORM_ANDROID
+					shaders.Init( assetManager, GetLogicalDevice() );
+#else
+					shaders.Init( GetLogicalDevice() );
+#endif
+
+					pState->vertexInput = GeneratePipelineStateCI_VertexInput( shaders.vertexBindings, shaders.vertexAttributes );
+					return CreateGraphicsPipeline(
+						vkLayout,
+						outPipeline,
+						vkRenderPass,
+						shaders.stages,
+						&pState->vertexInput,
+						&pState->assembly,
+						nullptr,
+						&pState->viewport,
+						&pState->rasterization,
+						&pState->multisample,
+						&pState->depthStencil,
+						&pState->colorBlend,
+						&pState->dynamicState,
+						VK_NULL_HANDLE,
+						unSubpass );
+				} );
+			return VK_SUCCESS;
+		}
+
+		SShaderSet shaders( sVertexShaderFilename, sFragmentShaderFilename );
+		SetupPBRVertexAttributes( shaders );
 
 		#ifdef XR_USE_PLATFORM_ANDROID
-			pShaderSet->Init( assetManager, GetLogicalDevice() );
+		shaders.Init( assetManager, GetLogicalDevice() );
 		#else
-			pShaderSet->Init( GetLogicalDevice() );
+		shaders.Init( GetLogicalDevice() );
 		#endif
 
-		pipelineState.vertexInput = GeneratePipelineStateCI_VertexInput( pShaderSet->vertexBindings, pShaderSet->vertexAttributes ); 
+		auto vertexInput = GeneratePipelineStateCI_VertexInput( shaders.vertexBindings, shaders.vertexAttributes );
 
 		std::vector< VkDescriptorSetLayout > layouts;
 		if ( bCreateAsMainPBRPipeline )
@@ -1571,6 +1932,8 @@ namespace xrlib
 		}
 
 		outPipelineIndex = pRenderInfo->AddNewPipeline();
+		RecordStencilReference( pRenderInfo, outPipelineIndex, pipelineState );
+
 		if ( bCreateAsMainPBRPipeline )
 		{
 			outPipelines.pbr = outPipelineIndex;
@@ -1580,8 +1943,8 @@ namespace xrlib
 			pRenderInfo->vecPipelineLayouts[ outPipelines.pbrLayout ],
 			pRenderInfo->vecGraphicsPipelines[ outPipelineIndex ],
 			vkRenderPass,
-			pShaderSet->stages,
-			&pipelineState.vertexInput,
+			shaders.stages,
+			&vertexInput,
 			&pipelineState.assembly,
 			nullptr,
 			&pipelineState.viewport,
@@ -1710,8 +2073,9 @@ namespace xrlib
 		uint32_t poolCount ) 
 	{ 
 
+		// Expose material data to vertex shaders for mesh deformation
 		std::vector< SDescriptorBinding > pbrBindings = {
-		{ 0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT },
+			{ 0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT },
 		{ 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT },
 		{ 2, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT },
 		{ 3, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT },
@@ -1926,13 +2290,18 @@ namespace xrlib
 					return FailFrame( imageResult );
 				colorReady = true;
 
-				imageResult = m_pSession->AcquireFrameImage( &state.unCurrentSwapchainImage_Depth, GetDepthSwapchain() );
-				if ( imageResult != XR_SUCCESS )
-					return FailFrame( imageResult );
-				imageResult = m_pSession->WaitForFrameImage( GetDepthSwapchain(), XR_INFINITE_DURATION );
-				if ( imageResult != XR_SUCCESS )
-					return FailFrame( imageResult );
-				depthReady = true;
+				if ( GetDepthSwapchain() )
+				{
+					imageResult = m_pSession->AcquireFrameImage( &state.unCurrentSwapchainImage_Depth, GetDepthSwapchain() );
+					if ( imageResult != XR_SUCCESS )
+						return FailFrame( imageResult );
+					imageResult = m_pSession->WaitForFrameImage( GetDepthSwapchain(), XR_INFINITE_DURATION );
+					if ( imageResult != XR_SUCCESS )
+						return FailFrame( imageResult );
+					depthReady = true;
+				}
+				else
+					state.unCurrentSwapchainImage_Depth = 0;
 
 				// Update frame layers (eye projection views)
 				for ( uint32_t i = 0; i < k_EyeCount; i++ )
@@ -1943,19 +2312,29 @@ namespace xrlib
 					state.projectionLayerViews[ i ].subImage.imageArrayIndex = i;
 					state.projectionLayerViews[ i ].subImage.imageRect.offset = { 0, 0 };
 					state.projectionLayerViews[ i ].subImage.imageRect.extent = GetTexutreExtent2Di();
+					state.projectionLayerViews[ i ].next = nullptr;
+				}
+
+				UpdateRenderExtent( pRenderInfo );
+				const auto renderExtent = GetRenderExtent();
+				const XrExtent2Di renderExtent2Di { static_cast< int32_t >( renderExtent.width ), static_cast< int32_t >( renderExtent.height ) };
+
+				for ( uint32_t i = 0; i < k_EyeCount; i++ )
+				{
+					state.projectionLayerViews[ i ].subImage.imageRect.extent = renderExtent2Di;
 
 					auto &depthInfo = depthInfos[ i ];
 					depthInfo.type = XR_TYPE_COMPOSITION_LAYER_DEPTH_INFO_KHR;
 					depthInfo.subImage.swapchain = GetDepthSwapchain();
 					depthInfo.subImage.imageArrayIndex = i;
 					depthInfo.subImage.imageRect.offset = state.imageRectOffsets[ i ];
-					depthInfo.subImage.imageRect.extent = GetTexutreExtent2Di();
+					depthInfo.subImage.imageRect.extent = renderExtent2Di;
 					depthInfo.minDepth = state.minDepth;
 					depthInfo.maxDepth = state.maxDepth;
 					depthInfo.nearZ = state.nearZ;
 					depthInfo.farZ = state.farZ;
 
-					state.projectionLayerViews[ i ].next = GetAppInstance()->IsExtensionEnabled( XR_KHR_COMPOSITION_LAYER_DEPTH_EXTENSION_NAME ) ? &depthInfo : nullptr;
+					state.projectionLayerViews[ i ].next = GetDepthSwapchain() && GetAppInstance()->IsExtensionEnabled( XR_KHR_COMPOSITION_LAYER_DEPTH_EXTENSION_NAME ) ? &depthInfo : nullptr;
 				}
 
 				// Calculate view projection matrices for each eye
@@ -1964,11 +2343,21 @@ namespace xrlib
 				XrMatrix4x4f_Multiply( &state.eyeVPs[ k_Left ], &state.eyeProjectionMatrices[ k_Left ], &state.eyeViewMatrices[ k_Left ] );
 				XrMatrix4x4f_Multiply( &state.eyeVPs[ k_Right ], &state.eyeProjectionMatrices[ k_Right ], &state.eyeViewMatrices[ k_Right ] );
 
+				// Transform draws into app space and eye positions back into scene space
+				XrMatrix4x4f sceneInverse;
+				XrMatrix4x4f_Invert( &sceneInverse, &state.sceneTransform );
+				for ( uint32_t i = 0; i < 2; ++i )
+				{
+					const XrMatrix4x4f viewProjection = state.eyeVPs[ i ];
+					XrMatrix4x4f_Multiply( &state.eyeVPs[ i ], &viewProjection, &state.sceneTransform );
+				}
+
 				if ( pRenderInfo->pSceneLighting )
 				{
 					for ( uint32_t i = 0; i < 2; ++i )
 					{
-						const auto &position = m_vecEyeViews[ i ].pose.position;
+						XrVector3f position;
+						XrMatrix4x4f_TransformVector3f( &position, &sceneInverse, &m_vecEyeViews[ i ].pose.position );
 						pRenderInfo->pSceneLighting->eyePositions[ i ] = { position.x, position.y, position.z, 1.f };
 					}
 					pRenderInfo->pSceneLighting->outputSRGB = m_vkColorFormat == VK_FORMAT_R8G8B8A8_SRGB || m_vkColorFormat == VK_FORMAT_B8G8R8A8_SRGB;
@@ -2106,10 +2495,14 @@ namespace xrlib
 				colorReady = false;
 				if ( imageResult != XR_SUCCESS )
 					return FailFrame( imageResult );
-				imageResult = m_pSession->ReleaseFrameImage( GetDepthSwapchain() );
-				depthReady = false;
-				if ( imageResult != XR_SUCCESS )
-					return FailFrame( imageResult );
+
+				if ( GetDepthSwapchain() )
+				{
+					imageResult = m_pSession->ReleaseFrameImage( GetDepthSwapchain() );
+					depthReady = false;
+					if ( imageResult != XR_SUCCESS )
+						return FailFrame( imageResult );
+				}
 			}
 
 			// Assemble frame layers
@@ -2160,6 +2553,38 @@ namespace xrlib
 			return result;
 	}
 
+	// Clamp the recommended projection extent to the configured floor and swapchain size
+	void CStereoRender::UpdateRenderExtent( CRenderInfo *pRenderInfo )
+	{
+		m_renderExtent = { 0, 0 };
+
+		if ( !m_fnRecommendedResolution )
+			return;
+
+		auto &state = pRenderInfo->state;
+		XrCompositionLayerProjection layer { XR_TYPE_COMPOSITION_LAYER_PROJECTION };
+		layer.space = m_pSession->GetAppSpace();
+		layer.viewCount = static_cast< uint32_t >( state.projectionLayerViews.size() );
+		layer.views = state.projectionLayerViews.data();
+
+		XrRecommendedLayerResolutionGetInfoMETA info { XR_TYPE_RECOMMENDED_LAYER_RESOLUTION_GET_INFO_META };
+		info.layer = reinterpret_cast< const XrCompositionLayerBaseHeader * >( &layer );
+		info.predictedDisplayTime = state.frameState.predictedDisplayTime;
+		XrRecommendedLayerResolutionMETA recommended { XR_TYPE_RECOMMENDED_LAYER_RESOLUTION_META };
+
+		if ( XR_FAILED( m_fnRecommendedResolution( m_pSession->GetXrSession(), &info, &recommended ) ) || !recommended.isValid )
+			return;
+
+		const float fFloor = std::clamp( fMinRenderScale, 0.1f, 1.0f );
+		const auto Fit = [ fFloor ]( int32_t nRecommended, uint32_t unTexture )
+		{
+			const uint32_t unLeast = std::max( 1u, static_cast< uint32_t >( std::ceil( static_cast< float >( unTexture ) * fFloor ) ) );
+			return std::clamp( static_cast< uint32_t >( std::max( nRecommended, 1 ) ), unLeast, unTexture );
+		};
+
+		m_renderExtent = { Fit( recommended.recommendedImageDimensions.width, m_unTextureWidth ), Fit( recommended.recommendedImageDimensions.height, m_unTextureHeight ) };
+	}
+
 	VkResult CStereoRender::BeginDraw(
 		const uint32_t unSwpachainImageIndex,
 		std::vector< VkClearValue > &vecClearValues,
@@ -2187,10 +2612,16 @@ namespace xrlib
 			renderPassBeginInfo.renderPass = renderpass;
 			renderPassBeginInfo.framebuffer = m_vecMultiviewRenderTargets.at( unSwpachainImageIndex ).framebuffers.at( unDepthImageIndex );
 			renderPassBeginInfo.renderArea.offset = { 0, 0 };
-			renderPassBeginInfo.renderArea.extent = GetTextureExtent();
+			renderPassBeginInfo.renderArea.extent = GetRenderExtent();
 
 			// Start render pass
 			vkCmdBeginRenderPass( GetFrameCommandBuffer(), &renderPassBeginInfo, subpass );
+
+			const auto extent = GetRenderExtent();
+			const VkViewport viewport { 0.0f, 0.0f, static_cast< float >( extent.width ), static_cast< float >( extent.height ), 0.0f, 1.0f };
+			const VkRect2D scissor { { 0, 0 }, extent };
+			vkCmdSetViewport( GetFrameCommandBuffer(), 0, 1, &viewport );
+			vkCmdSetScissor( GetFrameCommandBuffer(), 0, 1, &scissor );
 		}
 		return VK_SUCCESS;
 	}

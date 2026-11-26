@@ -21,6 +21,7 @@
 #include <xrvk/primitive.hpp>
 #include <xrvk/mesh.hpp>
 #include <xrvk/gltf.hpp>
+#include <xrvk/pipeline_workers.hpp>
 
 namespace xrlib
 {
@@ -126,6 +127,18 @@ namespace xrlib
 		uint32_t pbrFragmentDescriptorLayout = 0;
 		uint32_t pbrFragmentDescriptorPool = 0;
 		uint32_t skinningDescriptorLayout = UINT32_MAX;
+
+		// Define app bindings before creating the main PBR pipeline. CAppSetBinder binds them in one set after skinning
+		std::vector< SDescriptorBinding > pbrAppBindings;
+		uint32_t pbrAppDescriptorLayout = UINT32_MAX;
+		uint32_t pbrAppSet = UINT32_MAX; ///< App set index after main pipeline creation
+
+		// Set these layouts before main pipeline creation. They follow the app set (or skinning) in list order.
+		// Use CDescriptorBinder to bind them
+		std::vector< uint32_t > pbrExtraDescriptorLayouts;
+
+		// PBR descriptor set limit (0 uses the device limit)
+		uint32_t pbrMaxDescriptorSets = 0;
 	};
 
 	struct SShader
@@ -240,6 +253,8 @@ namespace xrlib
 			 VkImage vkDepthTexture = VK_NULL_HANDLE;
 			 VkImageView vkDepthImageView = VK_NULL_HANDLE;
 
+			 VkImageView vkDensityMapView = VK_NULL_HANDLE; ///< Fragment density map from the runtime, only when foveated
+
 			 VkFramebuffer vkFrameBuffer = VK_NULL_HANDLE;
 
 			 // One framebuffer for each independently acquired depth image
@@ -264,6 +279,55 @@ namespace xrlib
 		};
 
 #pragma endregion TYPES
+
+		/// <summary>
+		/// Asks for fixed foveated rendering, call before Init. Needs XR_FB_foveation, XR_FB_foveation_vulkan and
+		/// XR_FB_swapchain_update_state enabled and VK_EXT_fragment_density_map in CVulkan::vecLogicalDeviceExtensions.
+		/// Apply a level afterwards with FB::CFoveation
+		/// </summary>
+		void RequestFoveation() { m_bFoveationRequested = true; }
+
+		// Set before pipeline creation. Disable to shade once per pixel
+		bool bSampleShading = true;
+
+		// Set before Init. Unsupported colour or depth sample counts fall back to 2
+		VkSampleCountFlagBits vkSampleCount = VK_SAMPLE_COUNT_2_BIT;
+
+		// Scales the recommended eye resolution. Set before Init
+		float fResolutionScale = 1.0f;
+
+		// Enable before Init to submit depth with XR_KHR_composition_layer_depth.
+		// Disabling it skips the depth swapchain and MSAA depth resolve
+		bool bSubmitDepth = true;
+
+		/// <summary>
+		/// True if Init enabled foveation
+		/// </summary>
+		const bool IsFoveated() { return m_bFoveated; }
+
+		// Set before Init and enable XR_META_recommended_layer_resolution to render the recommended subrect.
+		// fMinRenderScale sets the floor on each axis. Without a recommendation the full image is used
+		bool bDynamicResolution = false;
+		float fMinRenderScale = 0.7f;
+
+		/// <summary>
+		/// True if the runtime can supply per-frame render sizes
+		/// </summary>
+		const bool IsDynamicResolution() { return m_fnRecommendedResolution != nullptr; }
+
+		/// <summary>
+		/// Eye render extent for the current frame
+		/// </summary>
+		VkExtent2D GetRenderExtent() { return m_renderExtent.width ? m_renderExtent : GetTextureExtent(); }
+
+		/// <summary>
+		/// Smaller of the horizontal and vertical render scales for this frame
+		/// </summary>
+		float GetRenderScale()
+		{
+			const auto extent = GetRenderExtent();
+			return m_unTextureWidth && m_unTextureHeight ? std::min( (float) extent.width / (float) m_unTextureWidth, (float) extent.height / (float) m_unTextureHeight ) : 1.0f;
+		}
 
 		XrResult Init( uint32_t unTextureFaceCount = 1, uint32_t unTextureMipCount = 1 );
 		XrResult CreateSwapchains( uint32_t unFaceCount = 1, uint32_t unMipCount = 1 );
@@ -329,7 +393,7 @@ namespace xrlib
 			void *pNext = nullptr );
 
 		VkPipelineMultisampleStateCreateInfo GeneratePipelineStateCI_MultisampleCI(
-			VkSampleCountFlagBits rasterizationSamples = VK_SAMPLE_COUNT_2_BIT,
+			VkSampleCountFlagBits rasterizationSamples = VK_SAMPLE_COUNT_FLAG_BITS_MAX_ENUM, ///< Defaults to the renderer's vkSampleCount
 			VkBool32 sampleShadingEnable = VK_TRUE,
 			float minSampleShading = 0.25f,
 			VkSampleMask *pSampleMask = nullptr,
@@ -439,6 +503,31 @@ namespace xrlib
 			SPipelineStateInfo &pipelineState,
 			bool bCreateAsMainPBRPipeline,
 			uint32_t unDescriptorPoolCount);
+
+		/// <summary>Starts worker threads for PBR pipeline builds</summary>
+		/// <remarks>Pipeline indices are reserved immediately. Draws are skipped until their handles are installed.
+		/// Layouts and descriptors are created synchronously</remarks>
+		void StartPipelineWorkers( uint32_t unThreads );
+
+		/// <summary>Stops the workers and drops jobs that haven't started</summary>
+		/// <remarks>Call before destroying the render info</remarks>
+		void StopPipelineWorkers();
+
+		/// <summary>Installs completed pipelines on the calling thread. Call from the render thread</summary>
+		/// <returns>The first build error in this batch, or VK_SUCCESS</returns>
+		VkResult CollectPipelines( CRenderInfo *pRenderInfo );
+
+		/// <summary>Waits for queued builds, then collects their results on the render thread</summary>
+		VkResult WaitForPipelines( CRenderInfo *pRenderInfo );
+
+		/// <returns>Total builds queued since the workers started (0 without workers)</returns>
+		uint32_t GetQueuedPipelineCount();
+
+		/// <returns>Number of consecutive collected results from the start of the queue, including failures</returns>
+		uint32_t GetInstalledPipelineCount();
+
+		/// <returns>Total build time summed across workers (milliseconds)</returns>
+		double GetPipelineBuildMs();
 
 		VkResult CreateGraphicsPipeline( 
 			VkPipelineLayout &outLayout, 
@@ -639,8 +728,15 @@ namespace xrlib
 
 	  private:
 		CSession *m_pSession = nullptr;
+		std::unique_ptr< CPipelineWorkers > m_pPipelineWorkers;
 		XrResult m_xrFrameError = XR_SUCCESS;
 		bool m_bUseVisMask = false;
+		bool m_bFoveationRequested = false;
+		bool m_bFoveated = false;
+		PFN_xrGetRecommendedLayerResolutionMETA m_fnRecommendedResolution = nullptr;
+		VkExtent2D m_renderExtent { 0, 0 }; ///< Current frame extent (zero uses the swapchain extent)
+
+		void UpdateRenderExtent( CRenderInfo *pRenderInfo );
 
 		uint32_t m_unTextureWidth = 0;
 		uint32_t m_unTextureHeight = 0;
@@ -659,6 +755,7 @@ namespace xrlib
 
 		std::vector< XrSwapchainImageVulkan2KHR > m_vecSwapchainColorImages;
 		std::vector< XrSwapchainImageVulkan2KHR > m_vecSwapchainDepthImages;
+		std::vector< XrSwapchainImageFoveationVulkanFB > m_vecSwapchainDensityMaps;
 		std::vector< SMultiviewRenderTarget > m_vecMultiviewRenderTargets;
 
 		// Created on first use to match the CRenderInfo frames in flight
