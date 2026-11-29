@@ -33,7 +33,7 @@ set(XRLIB_BIN_OUT "${XRLIB_ROOT}/bin" CACHE PATH "Binary output directory")
 set(XRLIB_LIB_OUT "${XRLIB_ROOT}/lib" CACHE PATH "Library output directory")
 set(THIRD_PARTY "${XRLIB_ROOT}/third_party")
 set(XRLIB_EXT_INCLUDE "${XRLIB_INCLUDE}/${XRLIB}/ext")
-set(XRLIB_EXT_SRC "${XRLIB_SRC}/${XRLIB}/ext")
+set(XRLIB_EXT_SRC "${XRLIB_SRC}/ext")
 
 set(XRVK_INCLUDE "${XRLIB_INCLUDE}/xrvk")
 set(XRVK_SRC "${XRLIB_SRC}/xrvk")
@@ -101,8 +101,15 @@ file(GLOB_RECURSE XRVK_SOURCE
 # Keep the optional renderer out of the core source list.
 list(REMOVE_ITEM XRLIB_SOURCE ${XRVK_SOURCE})
 
-# Exclude extensions (option)
+# List dependencies first so excluding one also excludes its dependants
 macro(exclude_extension option_var file_name)
+    foreach(dependency_var ${ARGN})
+        if(${dependency_var} AND NOT ${option_var})
+            message(STATUS "${option_var} turned on by ${dependency_var}")
+            set(${option_var} ON)
+        endif()
+    endforeach()
+
     if(${option_var})
         list(REMOVE_ITEM XRLIB_HEADERS "${XRLIB_EXT_INCLUDE}/${file_name}.hpp")
         list(REMOVE_ITEM XRLIB_SOURCE "${XRLIB_EXT_SRC}/${file_name}.cpp")
@@ -122,11 +129,11 @@ option(EXCLUDE_META_SIMULTANEOUS_HANDS_AND_CONTROLLERS "EXCLUDE_META_SIMULTANEOU
 exclude_extension(EXCLUDE_KHR_VISIBILITY_MASK "KHR/visibility_mask")
 exclude_extension(EXCLUDE_EXT_HAND_TRACKING "EXT/hand_tracking")
 exclude_extension(EXCLUDE_EXT_HAND_INTERACTION "EXT/hand_interaction")
-exclude_extension(EXCLUDE_EXT_HAND_JOINTS_MOTION_RANGE "EXT/hand_joints_motion_range")
+exclude_extension(EXCLUDE_EXT_HAND_JOINTS_MOTION_RANGE "EXT/hand_joints_motion_range" EXCLUDE_EXT_HAND_TRACKING)
 exclude_extension(EXCLUDE_FB_DISPLAY_REFRESH "FB/display_refresh_rate")
-exclude_extension(EXCLUDE_FB_HAND_TRACKING_MESH "FB/hand_tracking_mesh")
-exclude_extension(EXCLUDE_FB_PASSTHROUGH "FB/passthrough")
+exclude_extension(EXCLUDE_FB_HAND_TRACKING_MESH "FB/hand_tracking_mesh" EXCLUDE_EXT_HAND_TRACKING)
 exclude_extension(EXCLUDE_FB_TRIANGLE_MESH "FB/triangle_mesh")
+exclude_extension(EXCLUDE_FB_PASSTHROUGH "FB/passthrough" EXCLUDE_FB_TRIANGLE_MESH)
 exclude_extension(EXCLUDE_META_SIMULTANEOUS_HANDS_AND_CONTROLLERS "META/simultaneous_hands_and_controllers")
 
 # Set shaders
