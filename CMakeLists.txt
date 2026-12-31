@@ -54,6 +54,10 @@ option(ENABLE_RENDERDOC "Enable renderdoc for render debugs" ON)
 option(ENABLE_VULKAN_DEBUG "Enable vulkan debugging" OFF) 
 option(BUILD_XRVK_TOOLS "Build xrvk host asset tools on desktop" ON)
 
+# Build tests by default when building xrlib on its own
+include(CMakeDependentOption)
+cmake_dependent_option(XRLIB_BUILD_TESTS "Build xrlib tests on the host" ${PROJECT_IS_TOP_LEVEL} "NOT CMAKE_CROSSCOMPILING" OFF)
+
 # For windows, we need to override openxr's resource script, so define the rc files here which will be used during binary pre-build
 if(${CMAKE_SYSTEM_NAME} MATCHES "Windows")
     set(SRC_RC "${CMAKE_CURRENT_SOURCE_DIR}/win_dll_metadata.rc")
@@ -244,6 +248,11 @@ set(BUILD_WITH_SYSTEM_JSONCPP OFF CACHE BOOL "Use bundled JsonCpp for the OpenXR
 set(XRLIB_OPENXR_LIBRARY "" CACHE FILEPATH "External OpenXR runtime/loader binary; empty builds the bundled loader")
 if(NOT XRLIB_OPENXR_LIBRARY)
     add_subdirectory(${OPENXR_ROOT})
+
+    # Override the loader's -fno-rtti so apps can catch exceptions by type
+    if(NOT MSVC AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+        target_compile_options(openxr_loader PRIVATE "$<$<COMPILE_LANGUAGE:CXX>:-frtti>")
+    endif()
 endif()
 
 # Add glTF parsing dependencies for xrvk
@@ -446,4 +455,15 @@ add_custom_command(TARGET ${XRLIB} POST_BUILD
 # Build shaders as a dependency rather than starting a nested build.
 if(NOT ANDROID AND BUILD_SHADERS)
     add_dependencies(${XRLIB} _compile_shaders)
+endif()
+
+
+###############
+# BUILD TESTS #
+###############
+
+# If we turn tests off, update the CMake options and clear the previous tests from CTest
+if(XRLIB_BUILD_TESTS OR EXISTS "${CMAKE_CURRENT_BINARY_DIR}/tests/CTestTestfile.cmake")
+    enable_testing()
+    add_subdirectory(tests)
 endif()

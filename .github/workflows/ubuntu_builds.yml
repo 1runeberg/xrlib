@@ -22,3 +22,16 @@ jobs:
             }
           build-as-static : "OFF"
           export-artifacts: "OFF"
+
+    build-static:
+        uses: ./.github/workflows/_src_desktop_builds.yml
+        with:
+          matrix-json: >
+            {
+              "include": [
+                { "os": "ubuntu-latest", "build_type": "Release", "cpp_compiler": "clang++", "enable_xrvk": "ON" },
+                { "os": "ubuntu-latest", "build_type": "Debug", "cpp_compiler": "g++", "enable_xrvk": "OFF", "reduced": true }
+              ]
+            }
+          build-as-static : "ON"
+          export-artifacts: "OFF"

@@ -42,12 +42,6 @@ jobs:
             name: xrlib-source
             path: ./
 
-      - name: Set reusable strings
-        id: strings
-        shell: bash
-        run: |
-          echo "build-output-dir=${{ github.workspace }}/build" >> "$GITHUB_OUTPUT"
-
       - name: Prepare Vulkan SDK
         uses: humbletim/setup-vulkan-sdk@c25f41106918cde0bf347e6f201277392b3a9e9d # v1.2.1
         with:
@@ -55,30 +49,56 @@ jobs:
           vulkan-components: Vulkan-Headers, Vulkan-Loader
           vulkan-use-cache: true
 
-      - name: Configure CMake on Linux
-        if: runner.os == 'Linux'
-        run: |
-          cmake -B ${{ steps.strings.outputs.build-output-dir }} \
-                -D CMAKE_CXX_COMPILER=${{ matrix.cpp_compiler }} \
-                -D CMAKE_BUILD_TYPE=${{ matrix.build_type }} \
-                -D BUILD_SHADERS=OFF \
-                -D BUILD_AS_STATIC=${{ inputs.build-as-static }} \
-                -D ENABLE_XRVK=${{ matrix.enable_xrvk }} \
-                -S ${{ github.workspace }}
+      - name: Configure CMake
+        run: >-
+          cmake -S . -B build
+          -DCMAKE_CXX_COMPILER=${{ matrix.cpp_compiler }}
+          -DCMAKE_BUILD_TYPE=${{ matrix.build_type }}
+          -DBUILD_SHADERS=OFF
+          -DBUILD_AS_STATIC=${{ inputs.build-as-static }}
+          -DENABLE_XRVK=${{ matrix.enable_xrvk }}
+          -DEXCLUDE_EXT_HAND_TRACKING=${{ matrix.reduced && 'ON' || 'OFF' }}
+          -DEXCLUDE_FB_TRIANGLE_MESH=${{ matrix.reduced && 'ON' || 'OFF' }}
+          -DXRLIB_BUILD_TESTS=ON
 
-      - name: Configure CMake on Windows
-        if: runner.os == 'Windows'
-        run: |
-          cmake -B ${{ steps.strings.outputs.build-output-dir }} `
-                -D CMAKE_CXX_COMPILER=${{ matrix.cpp_compiler }} `
-                -D CMAKE_BUILD_TYPE=${{ matrix.build_type }} `
-                -D BUILD_SHADERS=OFF `
-                -D BUILD_AS_STATIC=${{ inputs.build-as-static }} `
-                -D ENABLE_XRVK=${{ matrix.enable_xrvk }} `
-                -S ${{ github.workspace }}
+      - name: Build xrlib and tests
+        run: cmake --build build --config ${{ matrix.build_type }} --parallel 4
 
-      - name: Build xrlib
-        run: cmake --build ${{ steps.strings.outputs.build-output-dir }} --config ${{ matrix.build_type }}
+      - name: Check the tests included in this build
+        shell: python
+        env:
+          BUILD_TYPE: ${{ matrix.build_type }}
+          ENABLE_XRVK: ${{ matrix.enable_xrvk }}
+          REDUCED: ${{ matrix.reduced && 'ON' || 'OFF' }}
+        run: |
+          import json
+          import os
+          import subprocess
+
+          command = ['ctest', '--test-dir', 'build', '-C', os.environ['BUILD_TYPE'], '--show-only=json-v1']
+          tests = json.loads(subprocess.check_output(command))['tests']
+          targets = {test['name'].split('.')[0] for test in tests}
+          expected = {'xrlib-tests', 'xrlib-profile-tests', 'xrlib-ext-tests'}
+          if os.environ['ENABLE_XRVK'] == 'ON':
+              expected.add('xrvk-tests')
+
+          if targets != expected:
+              raise SystemExit(f'Expected {sorted(expected)}, found {sorted(targets)}')
+
+          # Check both extensions and their dependants
+          extensions = {'hand_tracking', 'hand_tracking_mesh', 'triangle_mesh', 'passthrough', 'passthrough_color_lut'}
+          labels = set()
+          for test in tests:
+              for prop in test['properties']:
+                  if prop['name'] == 'LABELS':
+                      labels.update(prop['value'])
+
+          expected = set() if os.environ['REDUCED'] == 'ON' else extensions
+          if labels & extensions != expected:
+              raise SystemExit(f'Expected {sorted(expected)}, found {sorted(labels & extensions)}')
+
+      - name: Run tests
+        run: ctest --test-dir build -C ${{ matrix.build_type }} --output-on-failure --no-tests=error --timeout 60
 
       - name: Upload build artifact (windows dll & symbol exports)
         if: ${{ inputs.export-artifacts == 'ON' && (matrix.os == 'windows-latest') &&  (inputs.build-as-static == 'OFF') }}

@@ -13,6 +13,8 @@
 
 #include <xrlib/ext/FB/triangle_mesh.hpp>
 
+#include <memory>
+#include <type_traits>
 #include <xrlib/common.hpp>
 
 namespace xrlib::FB
@@ -63,7 +65,10 @@ namespace xrlib::FB
 
 		// Create triangle mesh
 		XrTriangleMeshFB xrTriangleMeshFB = XR_NULL_HANDLE;
-        XR_RETURN_ON_ERROR(  xrCreateTriangleMeshFB( xrSession, &xrMeshCI, &xrTriangleMeshFB ) );
+		XR_RETURN_ON_ERROR( xrCreateTriangleMeshFB( xrSession, &xrMeshCI, &xrTriangleMeshFB ) );
+
+		// Release the mesh if an update fails before we add it to the cache
+		std::unique_ptr< std::remove_pointer_t< XrTriangleMeshFB >, PFN_xrDestroyTriangleMeshFB > pMesh( xrTriangleMeshFB, xrDestroyTriangleMeshFB );
 
 		// If mutable mesh, initialize topology
 		if ( flags & XR_TRIANGLE_MESH_MUTABLE_BIT_FB )
@@ -87,8 +92,8 @@ namespace xrlib::FB
 			XR_RETURN_ON_ERROR( xrTriangleMeshEndUpdateFB( xrTriangleMeshFB, xrMeshCI.vertexCount, xrMeshCI.triangleCount ) );
 		}
 
-
-		GetMeshes()->push_back( xrTriangleMeshFB );
+		m_vecMeshes.push_back( xrTriangleMeshFB );
+		pMesh.release();
 		return XR_SUCCESS;
 	}
 
@@ -112,6 +117,8 @@ namespace xrlib::FB
 		for ( auto &mesh : m_vecMeshes )
 			if ( mesh != XR_NULL_HANDLE )
 				xrDestroyTriangleMeshFB( mesh );
+
+		m_vecMeshes.clear();
 	}
 
 } 

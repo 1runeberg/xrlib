@@ -3,9 +3,11 @@
 
 A modern OpenXR wrapper library written in C++20 that streamlines XR development while maintaining OpenXR's full capabilities. Built with native Vulkan support, it abstracts complex API interactions without sacrificing performance or flexibility. 
 
+This is the latest iteration of OpenXRProvider (see [v1](https://github.com/1runeberg/OpenXRProvider), [v2](https://github.com/1runeberg/OpenXRProvider_v2)).
+
 The library features an optional physically-based rendering (PBR) engine specifically optimized for mixed reality applications, enabling developers to create high-fidelity immersive experiences with minimal boilerplate code.
 
-Developers can also quickly bootstrap immersive experiences by inheriting from `XrApp` (link to demos), or leverage the library's individual components for custom implementations.
+Developers can also quickly bootstrap immersive experiences by inheriting from `XrApp` (see [demos](https://github.com/1runeberg/xrlib-demos/blob/main/xrapp/xrapp.hpp)), or leverage the library's individual components for custom implementations.
 
 ## Demos
 Explore xrlib's capabilities through a collection of example applications available at [xrlib-demos](https://github.com/1runeberg/xrlib-demos). These demos showcase:

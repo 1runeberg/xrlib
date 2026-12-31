@@ -25,7 +25,7 @@ namespace xrlib
 
 	static bool StringCopy( char *outString, const uint32_t unOutStringLength, const std::string &sSourceString )
 	{
-		if ( unOutStringLength < static_cast< uint32_t >( sSourceString.size() ) )
+		if ( unOutStringLength <= sSourceString.size() )
 		{
 			StringReset( outString, unOutStringLength );
 			return false;

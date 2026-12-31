@@ -98,9 +98,9 @@ namespace xrlib::KHR
 				xrSession, 
 				outVertices, 
 				vecIndices, 
-				XrViewConfigurationType::XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO, 
+				xrViewConfigurationType,
 				unViewIndex, 
-				XrVisibilityMaskTypeKHR::XR_VISIBILITY_MASK_TYPE_HIDDEN_TRIANGLE_MESH_KHR ) );
+				xrVisibilityMaskType ) );
 
 		outIndices.clear();
 		for ( const auto &index : vecIndices )
@@ -127,9 +127,9 @@ namespace xrlib::KHR
 			xrSession, 
 			outVertices, 
 			outIndices, 
-			XrViewConfigurationType::XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO, 
+			xrViewConfigurationType,
 			unViewIndex, 
-			XrVisibilityMaskTypeKHR::XR_VISIBILITY_MASK_TYPE_HIDDEN_TRIANGLE_MESH_KHR );
+			xrVisibilityMaskType );
 	}
 
 	XrResult CVisibilityMask::UpdateVisMaskShortIndices(
@@ -148,9 +148,9 @@ namespace xrlib::KHR
 			xrSession, 
 			outVertices, 
 			outIndices, 
-			XrViewConfigurationType::XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO, 
+			xrViewConfigurationType,
 			unViewIndex, 
-			XrVisibilityMaskTypeKHR::XR_VISIBILITY_MASK_TYPE_HIDDEN_TRIANGLE_MESH_KHR );
+			xrVisibilityMaskType );
 	}
 
 } 

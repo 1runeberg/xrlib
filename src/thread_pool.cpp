@@ -12,6 +12,8 @@
 
 #include <xrlib/thread_pool.hpp>
 
+#include <algorithm>
+
 namespace xrlib
 {
 
@@ -194,24 +196,13 @@ namespace xrlib
 	void CThreadPool::CreateDedicatedThread( EThreadType type )
 	{
 		auto &dedicated = m_dedicatedThreads[ type ];
-		EThreadType threadType = type; // Create a copy for the lambda
 
 		dedicated.thread = std::thread(
-			[ this, &dedicated, threadType ]()
+			[ this, &dedicated ]()
 			{
 				#ifdef XR_PLATFORM_ANDROID
 					ThreadAttacher attacher( pJvm );
 				#endif
-
-				// Set default priorities
-				if ( threadType == EThreadType::Render )
-				{
-					this->SetThreadPriority( dedicated.thread, EThreadPriority::High );
-				}
-				else if ( threadType == EThreadType::Input )
-				{
-					this->SetThreadPriority( dedicated.thread, EThreadPriority::Normal );
-				}
 
 				while ( !dedicated.stop )
 				{
@@ -230,6 +221,8 @@ namespace xrlib
 					m_syncCondition.notify_all();
 				}
 			} );
+
+		SetThreadPriority( dedicated.thread, type == EThreadType::Render ? EThreadPriority::High : EThreadPriority::Normal );
 	}
 
 	SDedicatedThread &CThreadPool::GetDedicatedThread( EThreadType type ) { return m_dedicatedThreads[ type ]; }
@@ -240,15 +233,21 @@ namespace xrlib
 
 		while ( m_running )
 		{
-			std::this_thread::sleep_for( std::chrono::milliseconds( SCALE_CHECK_INTERVAL ) );
 
-			double utilizationRatio = static_cast< double >( m_activeWorkers ) / m_currentWorkers;
+			// Allow shutdown to wake the scaling thread between checks
+			std::unique_lock lock( m_syncMutex );
+			if ( m_syncCondition.wait_for( lock, std::chrono::milliseconds( SCALE_CHECK_INTERVAL ), [ this ] { return !m_running; } ) )
+				return;
 
-			if ( utilizationRatio >= SCALE_UP_THRESHOLD && m_currentWorkers < maxThreads )
+			lock.unlock();
+
+			const double utilizationRatio = static_cast< double >( m_activeWorkers ) / ( m_threadPool.size() + m_workerThreads.size() );
+
+			if ( utilizationRatio >= SCALE_UP_THRESHOLD && m_workerThreads.size() < maxThreads )
 			{
 				AddWorkerThread();
 			}
-			else if ( utilizationRatio <= SCALE_DOWN_THRESHOLD && m_currentWorkers > MIN_WORKER_THREADS )
+			else if ( utilizationRatio <= SCALE_DOWN_THRESHOLD && m_workerThreads.size() > MIN_WORKER_THREADS )
 			{
 				RemoveWorkerThread();
 			}
@@ -257,9 +256,9 @@ namespace xrlib
 
 	void CThreadPool::AddWorkerThread() 
 	{
-		std::unique_lock lock( m_taskMutex );
-		m_workerThreads.emplace_back(
-			[ this ]()
+		auto &worker = m_workerThreads.emplace_back( std::make_unique< SWorkerThread >() );
+		worker->thread = std::thread(
+			[ this, pWorker = worker.get() ]()
 			{
 				#ifdef XR_PLATFORM_ANDROID
 				ThreadAttacher attacher( pJvm );
@@ -270,11 +269,12 @@ namespace xrlib
 					std::function< void() > task;
 					{
 						std::unique_lock lock( m_taskMutex );
-						m_taskCondition.wait( lock, [ this ]() { return !m_taskQueue.empty() || !m_running; } );
+						m_taskCondition.wait( lock, [ this, pWorker ] { return !m_running || pWorker->parked || !m_taskQueue.empty(); } );
 
-						if ( !m_running && m_taskQueue.empty() )
+						if ( !m_running || pWorker->parked )
 							return;
 
+						pWorker->active = true;
 						task = std::move( m_taskQueue.front() );
 						m_taskQueue.pop();
 					}
@@ -282,21 +282,27 @@ namespace xrlib
 					m_activeWorkers++;
 					task();
 					m_activeWorkers--;
+					pWorker->active = false;
 					m_syncCondition.notify_all();
 				}
 			} );
-		m_currentWorkers++;
 	}
 
 	void CThreadPool::RemoveWorkerThread() 
 	{
+		// Stop an idle worker before it can take another task
 		std::unique_lock lock( m_taskMutex );
-		if ( !m_workerThreads.empty() )
-		{
-			m_workerThreads.back().detach();
-			m_workerThreads.pop_back();
-			m_currentWorkers--;
-		}
+		const auto it = std::find_if( m_workerThreads.begin(), m_workerThreads.end(), []( const auto &worker ) { return !worker->active; } );
+		if ( it == m_workerThreads.end() )
+			return;
+
+		auto worker = std::move( *it );
+		m_workerThreads.erase( it );
+		worker->parked = true;
+		lock.unlock();
+
+		m_taskCondition.notify_all();
+		worker->thread.join();
 	}
 
 	void CThreadPool::InitializeThreadPool( size_t maxThreads ) 
@@ -377,16 +383,21 @@ namespace xrlib
 	void CThreadPool::Shutdown()
 	{
 		{
-			std::unique_lock lock( m_taskMutex );
+			std::scoped_lock lock( m_taskMutex, m_syncMutex );
 			m_running = false;
 		}
+
 		m_taskCondition.notify_all();
-		for ( auto &thread : m_workerThreads )
+		m_syncCondition.notify_all();
+
+		// The scaling thread can still add or remove workers
+		if ( m_scalingThread.joinable() )
+			m_scalingThread.join();
+
+		for ( auto &worker : m_workerThreads )
 		{
-			if ( thread.joinable() )
-			{
-				thread.join();
-			}
+			if ( worker->thread.joinable() )
+				worker->thread.join();
 		}
 
 		// Pooled workers leave once m_running clears, join them before their threads are destroyed
@@ -400,7 +411,11 @@ namespace xrlib
 
 		for ( auto &[ type, dedicated ] : m_dedicatedThreads )
 		{
-			dedicated.stop = true;
+			{
+				std::lock_guard lock( dedicated.mutex );
+				dedicated.stop = true;
+			}
+
 			dedicated.condition.notify_one();
 			if ( dedicated.thread.joinable() )
 			{
