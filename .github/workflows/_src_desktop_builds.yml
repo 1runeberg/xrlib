@@ -42,6 +42,15 @@ jobs:
             name: xrlib-source
             path: ./
 
+      - name: Add unzip for Vulkan SDK
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          if ! command -v unzip > /dev/null; then
+            choco install unzip --yes --no-progress
+          fi
+          unzip -v
+
       - name: Prepare Vulkan SDK
         uses: humbletim/setup-vulkan-sdk@c25f41106918cde0bf347e6f201277392b3a9e9d # v1.2.1
         with:
