@@ -56,10 +56,12 @@
 #include <future>
 #include <limits>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <queue>
 #include <string>
 #include <thread>
+#include <vector>
 
 namespace xrlib
 {
@@ -211,7 +213,7 @@ namespace xrlib
 		}
 
 		std::atomic< bool > m_running { false };
-		std::vector< std::thread > m_workerThreads;
+		std::vector< std::unique_ptr< SWorkerThread > > m_workerThreads;
 		std::queue< std::function< void() > > m_taskQueue;
 		std::mutex m_taskMutex;
 		std::condition_variable m_taskCondition;
@@ -221,7 +223,6 @@ namespace xrlib
 		std::condition_variable m_syncCondition;
 
 		std::atomic< size_t > m_activeWorkers { 0 };
-		std::atomic< size_t > m_currentWorkers { 0 };
 
 		static constexpr double SCALE_UP_THRESHOLD = 0.75;	 // Scale up when 75% of threads are active
 		static constexpr double SCALE_DOWN_THRESHOLD = 0.25; // Scale down when 25% of threads are active

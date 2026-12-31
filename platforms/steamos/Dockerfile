@@ -19,10 +19,12 @@ COPY include/ include/
 COPY src/ src/
 COPY res/ res/
 COPY third_party/ third_party/
+COPY tests/ tests/
 
 ARG BUILD_TYPE=Release
 ARG BUILD_AS_STATIC=OFF
 ARG ENABLE_XRVK=ON
+ARG XRLIB_BUILD_TESTS=OFF
 
 RUN test "$(uname -m)" = aarch64 \
     && cmake -S . -B build \
@@ -32,9 +34,14 @@ RUN test "$(uname -m)" = aarch64 \
         -DBUILD_XRVK_TOOLS=OFF \
         -DBUILD_AS_STATIC="${BUILD_AS_STATIC}" \
         -DENABLE_XRVK="${ENABLE_XRVK}" \
+        -DXRLIB_BUILD_TESTS="${XRLIB_BUILD_TESTS}" \
         -DXRLIB_LIB_OUT=/output/lib \
         -DXRLIB_BIN_OUT=/output/bin \
     && cmake --build build --parallel 4
+
+RUN if [ "${XRLIB_BUILD_TESTS}" = "ON" ]; then \
+        ctest --test-dir build -C "${BUILD_TYPE}" --output-on-failure --no-tests=error --timeout 60; \
+    fi
 
 FROM scratch AS libraries
 COPY --from=build /output/lib/ /

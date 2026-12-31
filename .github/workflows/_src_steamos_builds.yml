@@ -41,6 +41,7 @@ jobs:
             --build-arg CPP_COMPILER=${{ matrix.cpp_compiler }} \
             --build-arg BUILD_AS_STATIC=${{ inputs.build-as-static }} \
             --build-arg ENABLE_XRVK=${{ matrix.enable_xrvk }} \
+            --build-arg XRLIB_BUILD_TESTS=ON \
             --output type=local,dest=build/steamos-arm64/lib \
             -f platforms/steamos/Dockerfile .
 

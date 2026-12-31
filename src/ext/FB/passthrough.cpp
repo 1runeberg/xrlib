@@ -71,6 +71,7 @@ namespace xrlib::FB
 		// Create passthrough objects
 		XrPassthroughCreateInfoFB xrPassthroughCI = { XR_TYPE_PASSTHROUGH_CREATE_INFO_FB };
 		xrPassthroughCI.flags = 0;
+		xrPassthroughCI.next = pOtherInfo;
 		XrResult xrResult = xrCreatePassthroughFB( session, &xrPassthroughCI, &m_fbPassthrough );
 
 		if ( !XR_UNQUALIFIED_SUCCESS( xrResult ) )
@@ -208,6 +209,7 @@ namespace xrlib::FB
 		// Define layer
 		XrPassthroughLayerCreateInfoFB xrPassthroughLayerCI = { XR_TYPE_PASSTHROUGH_LAYER_CREATE_INFO_FB };
 		xrPassthroughLayerCI.passthrough = m_fbPassthrough;
+		xrPassthroughLayerCI.next = pOtherInfo;
         xrPassthroughLayerCI.flags = layerFlags;
 
 		switch ( eLayerType )

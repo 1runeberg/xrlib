@@ -22,3 +22,16 @@ jobs:
             }
           build-as-static : "OFF"
           export-artifacts: "OFF"
+
+    build-static:
+        uses: ./.github/workflows/_src_desktop_builds.yml
+        with:
+          matrix-json: >
+            {
+              "include": [
+                { "os": "windows-latest", "build_type": "Release", "cpp_compiler": "cl", "enable_xrvk": "ON" },
+                { "os": "windows-latest", "build_type": "Debug", "cpp_compiler": "cl", "enable_xrvk": "OFF", "reduced": true }
+              ]
+            }
+          build-as-static : "ON"
+          export-artifacts: "OFF"
