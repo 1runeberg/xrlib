@@ -1,5 +1,5 @@
 # xrlib - visionOS
-# Copyright 2026 Rune Berg
+# Copyright 2026-27 Rune Berg
 # SPDX-License-Identifier: Apache-2.0
 
 if(CMAKE_VERSION VERSION_LESS 3.28)
