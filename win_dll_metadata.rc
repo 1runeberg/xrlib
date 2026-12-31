@@ -1,6 +1,6 @@
 /*
  * xrlib:
- *      Copyright (c) 2024-26 Rune Berg (http://runeberg.io | https://github.com/1runeberg)
+ *      Copyright (c) 2024-27 Rune Berg (http://runeberg.io | https://github.com/1runeberg)
  *      Licensed under Apache 2.0 (https://www.apache.org/licenses/LICENSE-2.0)
  *      SPDX-License-Identifier: Apache-2.0
  *
@@ -36,7 +36,7 @@
 #define  XRLIB_COMPANY_NAME "https://github.com/1runeberg/xrlib"         
 #define  XRLIB_FILE_DESC "xrlib - OpenXR wrapper library for modern C++"     
 #define  XRLIB_FILENAME XRLIB_NAME ".dll"         
-#define  XRLIB_COPYRIGHT "xrlib (c) 2024 Rune Berg | openxr_loader (c) 2017-24 The Khronos Group Inc." 
+#define  XRLIB_COPYRIGHT "xrlib (c) 2024-27 Rune Berg | openxr_loader (c) 2017-24 The Khronos Group Inc." 
 
 VS_VERSION_INFO VERSIONINFO
  FILEVERSION XRLIB_VERSION_MAJOR,XRLIB_VERSION_MINOR,XRLIB_VERSION_PATCH,XRLIB_VERSION_TWEAK        // Define the file version using macros from version.h
